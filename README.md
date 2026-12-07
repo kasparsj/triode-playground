@@ -24,6 +24,7 @@ Run `git submodule update --init` if you cloned without the engine or changed br
 
 ```sh
 npm test
+npm run migrate:check-live-keys
 npm run build
 npm start -- --port 8772
 ```
@@ -32,13 +33,10 @@ In another terminal, with Playwright Chromium installed:
 
 ```sh
 npx playwright install chromium
-node scripts/smoke/browser-playground-editor.mjs
-node scripts/smoke/browser-playground-preset-recovery.mjs
-node scripts/smoke/browser-playground-share.mjs
-node scripts/smoke/browser-renderer-recovery.mjs http://127.0.0.1:8772/
+npm run test:browser
 ```
 
-The editor and preset recovery scripts default to installed Chrome. Set `TRIODE_PLAYGROUND_URL` for a different loopback server and use `--firefox` with Playwright Firefox to exercise WebGL 2. Pass `--require-webgpu` to the renderer recovery script on hosts where the selected browser supports WebGPU. The site repository verifies gallery navigation, historical demos and the hosted renderer bridge.
+The targeted browser suite uses Playwright Chromium with WebGL 2 for the preset and capture regressions. For extended editor coverage, run `node scripts/smoke/browser-playground-editor.mjs`. The extended editor and preset recovery scripts default to installed Chrome when run directly. Set `TRIODE_PLAYGROUND_URL` for a different loopback server and use `--firefox` with Playwright Firefox to exercise WebGL 2. Pass `--require-webgpu` to the renderer recovery script on hosts where the selected browser supports WebGPU. The site repository verifies gallery navigation, historical demos and the hosted renderer bridge.
 
 ## Hosted integration
 

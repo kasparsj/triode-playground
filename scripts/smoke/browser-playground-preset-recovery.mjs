@@ -135,11 +135,15 @@ const checkTrailSwitch = async (browser, baseUrl) => {
 };
 
 
-const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/playground/";
+const url = new URL(process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/playground/");
+const bundledChromium = process.argv.includes("--bundled-chromium");
+if (bundledChromium) url.searchParams.set("backend", "webgl2");
 const useFirefox = process.argv.includes("--firefox");
 const browser = await (useFirefox ? firefox : chromium).launch(useFirefox
   ? { firefoxUserPrefs: { "dom.webgpu.enabled": false, "webgl.force-enabled": true } }
-  : { channel: "chrome" });
+  : bundledChromium
+    ? { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] }
+    : { channel: "chrome" });
 try {
   await checkTrailSwitch(browser, url);
 } finally {
