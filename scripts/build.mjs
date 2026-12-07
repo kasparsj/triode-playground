@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
@@ -23,6 +23,13 @@ if (!enginePin || git(engine, 'rev-parse', 'HEAD') !== enginePin)
   throw new Error('Initialize the pinned engine with git submodule update --init.');
 const { version } = JSON.parse(await readFile(path.join(engine, 'package.json'), 'utf8'));
 
+if (hosted) {
+  await mkdir(output, { recursive: true });
+  if ((await readdir(output)).length > 0) {
+    throw new Error(`Hosted output directory must be empty: ${output}`);
+  }
+}
+
 await build({
   ...config,
   configFile: false,
@@ -30,6 +37,7 @@ await build({
   publicDir: false,
   build: {
     ...config.build,
+    emptyOutDir: !hosted,
     outDir: output,
     rollupOptions: { input: path.join(editor, 'index.html') },
   },
