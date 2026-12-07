@@ -1,0 +1,17 @@
+Triode Playground NOTICE
+=======================
+
+Triode Playground is distributed under AGPL-3.0-only. See LICENSE.
+The editor, presets and browser renderer protocol were extracted from the
+AGPL-covered parts of Triode and the hosted Triode editor. The pinned engine
+includes code derived from Hydra and hydra-synth, including contributions by
+ojack and project contributors. See engine/NOTICE and engine/LICENSE.
+
+The presets in site/playground-r3f/threejs/ adapt examples and shader logic
+from Three.js r157, copyright © 2010–2023 three.js authors, under the MIT
+License. See site/static/licenses/threejs-r157.txt. Dynamic Instancing and
+Dynamic Water Geometry load the r157 Suzanne geometry and water texture
+from the upstream revision at runtime.
+
+The font licenses are in site/static/fonts/. Presets which load upstream
+sketches retain their displayed source and license credits.
