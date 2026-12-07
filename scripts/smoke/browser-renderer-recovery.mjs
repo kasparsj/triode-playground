@@ -97,7 +97,7 @@ async function rendererRecovery(browser, backend = "webgl2") {
     const retry = page.locator("#retry-renderer-btn");
     const editor = page.locator("#code-editor");
     if (webgl) {
-      await page.goto(root.href);
+      await page.goto(new URL("playground/", root).href);
       await page.evaluate(() => window.sessionStorage.setItem("test-block-renderer", "1"));
       await page.goto(url.href);
       await error.waitFor();
