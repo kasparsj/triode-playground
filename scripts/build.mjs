@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
@@ -43,6 +43,7 @@ let html = (await readFile(index, 'utf8'))
 
 if (!hosted) {
   const assets = path.join(root, 'dist/assets');
+  await rm(assets, { recursive: true, force: true });
   await mkdir(path.join(assets, 'licenses'), { recursive: true });
   await cp(path.join(root, 'site/static/licenses/threejs-r157.txt'), path.join(assets, 'licenses/threejs-r157.txt'));
   await cp(path.join(root, 'site/static/standalone.css'), path.join(assets, 'standalone.css'));
