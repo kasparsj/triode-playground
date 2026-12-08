@@ -10,11 +10,12 @@ Use Node.js 22.13 or later.
 git clone --recurse-submodules https://github.com/kasparsj/triode-playground.git
 cd triode-playground
 npm ci
-npm run build
-npm start
+npm run dev
 ```
 
-Open the loopback URL printed by Vite. Choose a preset or New sketch, then use **Run** for the selected range or current cue. Use Ctrl+Shift+Enter to run the whole buffer. A link from **Copy link** opens with the draft loaded for review. Select Run to execute it.
+Vite opens the live-reload editor in your browser. You can also use [http://127.0.0.1:5173/](http://127.0.0.1:5173/) or the URL Vite prints if it picks a different port.
+
+Choose a preset or New sketch, then use **Run** for the selected range or current cue. Use Ctrl+Shift+Enter to run the whole buffer. A link from **Copy link** opens with the draft loaded for review. Select Run to execute it.
 
 The editor runs locally with no account, site checkout, or API. Some presets fetch attributed upstream assets or load external sketches. The editor uses WebGPU when available and supports WebGL 2. Add `?backend=webgl2` to force WebGL 2.
 
