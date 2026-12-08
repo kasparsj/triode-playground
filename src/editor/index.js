@@ -70,8 +70,9 @@ export function mountEditor(root, {
 
   const activeCues = new Set();
   const listeners = new AbortController();
-  const listen = (target, type, handler) =>
-    target.addEventListener(type, handler, { signal: listeners.signal });
+  const panelListeners = new AbortController();
+  const listen = (target, type, handler, signal = listeners.signal) =>
+    target.addEventListener(type, handler, { signal });
   let host, previousFrame, resizeObserver;
   let creatingHost = false;
   let rendererCleanup;
@@ -353,13 +354,17 @@ export function mountEditor(root, {
     });
   }
 
+  function cancelActiveCues() {
+    for (const lease of activeCues) lease.cancel();
+    activeCues.clear();
+  }
+
   function selectPrivateSnapshot(snapshot, named) {
     if (stopping) return;
     setLookControls(named);
     lookSelection++;
     invocation++;
-    for (const lease of activeCues) lease.cancel();
-    activeCues.clear();
+    cancelActiveCues();
     const sameCode = hasWorkingOutput && runningSketch?.source === snapshot.source &&
       runningSketch.preset === snapshot.preset;
     const live = sameCode ? Object.entries(snapshot.parameterValues).filter(([name, value]) =>
@@ -702,6 +707,7 @@ export function mountEditor(root, {
   }
 
   function loadDraft({ preset, newSketch: neutral, source, params, review, entry } = {}, { persist } = {}) {
+    if (stopping) return;
     const hasCodeOverride = typeof source === "string";
     const rawParams = typeof params === "string" ? params : params ? JSON.stringify(params) : null;
     let paramOverrides = params;
@@ -715,9 +721,16 @@ export function mountEditor(root, {
     if (!paramOverrides || typeof paramOverrides !== "object" || Array.isArray(paramOverrides)) {
       paramOverrides = null;
     }
+    const resetGraph = Boolean(privateSnapshot);
+    if (resetGraph) {
+      privateSnapshot = undefined;
+      setLookControls(false);
+      lookSelection++;
+      invocation++;
+    }
     loadExample(preset, {
       neutral, hasCodeOverride, codeOverride: source, paramOverrides, rawParams,
-      reviewBeforeRun: review, entry, persist,
+      reviewBeforeRun: review, entry, persist, resetGraph,
     });
   }
 
@@ -731,23 +744,23 @@ export function mountEditor(root, {
       reviewBeforeRun: restoredReview = false,
       persist = false,
       entry,
+      resetGraph = false,
       selectingSnapshot = false,
       runningScope,
     } = options;
     if (stopping) return;
     if (entry !== undefined) draftEntry = entry;
     const requestedExample = playgroundExamples.find((example) => example.id === exampleId);
-    const reviewBeforeRun = restoredReview || (requireTrustedRun &&
+    const reviewBeforeRun = restoredReview || (waitForSnapshot && !privateSnapshot) || (requireTrustedRun &&
       (rawParams !== null || (exampleId != null && !requestedExample)));
     // Code-only links from the original editor use its first preset's parameter schema.
     const nextExample = requestedExample ?? (neutral ? newSketch : hasCodeOverride ? legacyExamples[0] : defaultExample);
-    // A blank draft starts a new graph. Preset switches retain the existing
-    // lease rules for disjoint outputs that can finish before the new preset.
+    // A blank draft or a draft replacing a saved snapshot starts a new graph.
+    // Ordinary preset switches retain the existing disjoint-output lease rules.
     previewRun = undefined;
     if (!selectingSnapshot) {
-      if (nextExample === newSketch) {
-        for (const lease of activeCues) lease.cancel();
-        activeCues.clear();
+      if (nextExample === newSketch || resetGraph) {
+        cancelActiveCues();
         host?.resetOutputs();
         hasWorkingOutput = false;
       } else {
@@ -1048,14 +1061,15 @@ export function mountEditor(root, {
     rendererReady = false;
     invocation++;
     listeners.abort();
-    for (const lease of activeCues) lease.cancel();
-    activeCues.clear();
+    cancelActiveCues();
     audioBands?.dispose();
     audioBands = undefined;
     disconnectMandelbrot?.();
     editorPresentation.dispose();
     clearTimeout(state.shareStatusTimeoutId);
-    for (const control of root.querySelectorAll("button, select, textarea, input")) control.disabled = true;
+    for (const control of root.querySelectorAll("button:not([data-playground-panel]), select, textarea, input")) {
+      control.disabled = true;
+    }
     stopPromise = ready.finally(teardownRenderer).then(() => {
       clearError();
       setStatus("Shut down");
@@ -1065,6 +1079,7 @@ export function mountEditor(root, {
   }
 
   function dispose() {
+    panelListeners.abort();
     disposePromise ??= stop().finally(() => {
       root.replaceChildren();
       if (!alreadyStyled) root.classList.remove("playground-page");
@@ -1099,7 +1114,7 @@ export function mountEditor(root, {
   const { updateHighlight } = editorPresentation;
   for (const [index, button] of panelButtons.entries()) {
     const select = (tab) => editorPresentation.preserveScroll(() => applyPanel(tab.dataset.playgroundPanel));
-    listen(button, "click", () => select(button));
+    listen(button, "click", () => select(button), panelListeners.signal);
     listen(button, "keydown", (event) => {
       let target;
       if (event.key === "ArrowRight" || event.key === "ArrowLeft") target = panelButtons[1 - index];
@@ -1109,7 +1124,7 @@ export function mountEditor(root, {
       event.preventDefault();
       select(target);
       target.focus();
-    });
+    }, panelListeners.signal);
   }
   function setEditorLayout(layout) {
     if (stopping || !["overlay", "split"].includes(layout)) return;
@@ -1126,7 +1141,7 @@ export function mountEditor(root, {
   listen(compactView, "change", () => {
     const editing = byId("playground-code").contains(document.activeElement);
     applyPanel(compactView.matches && editing ? "code" : root.dataset.panel);
-  });
+  }, panelListeners.signal);
   applyPanel(root.dataset.panel);
 
   if (presentation) {

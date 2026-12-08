@@ -4,12 +4,13 @@ const root = document.querySelector("#mount");
 const fixture = {
   draftChanges: [],
   statuses: [],
-  mount({ draft, forceWebGL = true } = {}) {
+  mount({ draft, forceWebGL = true, waitForSnapshot = false } = {}) {
     fixture.draftChanges.length = 0;
     fixture.statuses.length = 0;
     fixture.editor = mountEditor(root, {
       draft,
       forceWebGL,
+      waitForSnapshot,
       onDraftChange(draft, change) {
         fixture.draftChanges.push({ draft, change });
       },

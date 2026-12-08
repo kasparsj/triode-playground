@@ -45,6 +45,7 @@ function updateArchiveLinks(draft) {
   editor.setArchiveLinks({
     legacy: legacy.href,
     glsl: new URL("docs/playground.html#locally-pinned-glsl-playground", site).href,
+    glslLabel: "GLSL archive setup",
   });
 }
 

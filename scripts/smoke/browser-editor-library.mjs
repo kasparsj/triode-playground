@@ -176,6 +176,118 @@ async function editorHost(browser, url) {
   }
 }
 
+async function savedLookToDraft(browser, url) {
+  const page = await browser.newPage({ viewport });
+  try {
+    await page.goto(url);
+    await page.evaluate(async () => {
+      const fixture = window.libraryFixture;
+      fixture.mount({ draft: { newSketch: true } });
+      await fixture.editor.ready;
+    });
+    const mount = page.locator("#mount");
+    const status = mount.locator("#status");
+    const field = mount.getByLabel("Scene cue");
+    const look = {
+      preset: "textured-box-jsx",
+      source: "solid(params.frequency / 24).out(o0); render(o0);",
+      mode: null,
+      parameterDefaults: [{ name: "frequency", label: "Frequency", min: 1, max: 24, step: 0.1, value: 8 }],
+      parameterValues: { frequency: 10 },
+    };
+    const draft = {
+      preset: "mandelbrot",
+      source: "window.mandelbrotRuns = (window.mandelbrotRuns ?? 0) + 1;\nsolid(params.zoom).out(o0); render(o0);",
+      params: { zoom: 0.1 },
+      review: true,
+    };
+    await page.evaluate((look) => window.libraryFixture.editor.applySnapshot(look, true), look);
+    await mount.getByRole("button", { name: "Run look", exact: true }).waitFor();
+    assert.equal(await field.inputValue(), look.source);
+    assert.equal(await field.isEditable(), false);
+    assert.equal(await mount.getByRole("spinbutton", { name: "Frequency value" }).inputValue(), "10");
+
+    const [current, saved] = await page.evaluate((draft) => {
+      const { editor } = window.libraryFixture;
+      editor.loadDraft(draft);
+      return [editor.draftSnapshot(), editor.revisionSnapshot()];
+    }, draft);
+    await status.filter({ hasText: /^Shared sketch loaded/ }).waitFor();
+    assert.equal(await field.inputValue(), draft.source);
+    assert.equal(await field.isEditable(), true);
+    assert.equal(await mount.getByRole("spinbutton", { name: "Zoom value" }).inputValue(), "0.1");
+    assert.equal(await mount.getByRole("spinbutton", { name: "Frequency value" }).count(), 0);
+    assert.equal(current.preset, draft.preset);
+    assert.equal(current.source, draft.source);
+    assert.deepEqual(JSON.parse(current.params), draft.params);
+    assert.equal(saved.preset, current.preset);
+    assert.equal(saved.source, current.source);
+    assert.equal(saved.parameterValues.zoom, draft.params.zoom);
+    assert.equal(Object.hasOwn(saved.parameterValues, "frequency"), false);
+    assert.equal(await page.evaluate(() => window.mandelbrotRuns), undefined);
+    await mount.getByRole("button", { name: "Run", exact: true }).click();
+    await status.filter({ hasText: /^Scene committed/ }).waitFor();
+    assert.equal(await page.evaluate(() => window.mandelbrotRuns), 1);
+
+    await page.evaluate(async ({ look, draft }) => {
+      const fixture = window.libraryFixture;
+      await fixture.editor.dispose();
+      fixture.mount({ waitForSnapshot: true });
+      await fixture.editor.ready;
+      fixture.editor.applySnapshot(look, true);
+      fixture.editor.loadDraft(draft);
+    }, { look, draft });
+    await status.filter({ hasText: /^Shared sketch loaded/ }).waitFor();
+    assert.equal(await field.isEditable(), false);
+    await mount.getByRole("button", { name: "Run whole sketch", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.mandelbrotRuns), 1, "A trusted click cannot run an unadmitted draft");
+    assert.match(await status.textContent(), /^Shared sketch loaded/);
+    await page.evaluate(() => window.libraryFixture.editor.dispose());
+    console.log("Leaving a saved look restored the public draft controls and snapshots. Private mounts still required snapshot admission.");
+  } finally {
+    await page.close();
+  }
+}
+
+async function compactShutdown(browser, url) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  try {
+    await page.goto(url);
+    const source = "// Save this draft after shutdown\nsolid(0.25).out(o0);";
+    await page.evaluate((source) => window.libraryFixture.mount({ draft: { newSketch: true, source } }), source);
+    const mount = page.locator("#mount");
+    const status = mount.locator("#status");
+    const field = mount.getByLabel("Scene cue");
+    const preview = mount.getByRole("tab", { name: "Preview", exact: true });
+    const code = mount.getByRole("tab", { name: "Code", exact: true });
+    await status.filter({ hasText: /^Shared sketch loaded/ }).waitFor();
+    assert.equal(await preview.getAttribute("aria-selected"), "true");
+    assert.equal(await field.isHidden(), true);
+    await mount.getByRole("button", { name: "Shutdown", exact: true }).click();
+    await status.filter({ hasText: /^Shut down$/ }).waitFor();
+    assert.equal(await code.isEnabled(), true);
+    await code.click();
+    await field.waitFor();
+    assert.equal(await code.getAttribute("aria-selected"), "true");
+    assert.equal(await field.inputValue(), source);
+
+    const disposed = await page.evaluate(async () => {
+      const root = document.getElementById("mount");
+      const oldPreview = root.querySelector("#preview-tab");
+      const oldCode = root.querySelector("#code-tab");
+      await window.libraryFixture.editor.dispose();
+      oldPreview.click();
+      const key = new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true });
+      oldCode.dispatchEvent(key);
+      return { children: root.childElementCount, panel: root.getAttribute("data-panel"), canceled: key.defaultPrevented };
+    });
+    assert.deepEqual(disposed, { children: 0, panel: null, canceled: false });
+    console.log("Compact Shutdown kept the draft reachable through Code. Disposal removed the UI and tab listeners.");
+  } finally {
+    await page.close();
+  }
+}
+
 async function disposePendingEditor(browser, url) {
   const page = await browser.newPage({ viewport });
   try {
@@ -243,6 +355,8 @@ try {
   fixtureServer = await preview({ ...config, preview: { ...listen, port: 18773 } });
   const url = fixtureServer.resolvedUrls.local[0];
   await editorHost(browser, url);
+  await savedLookToDraft(browser, url);
+  await compactShutdown(browser, url);
   await disposePendingEditor(browser, url);
 } finally {
   await browser.close();
