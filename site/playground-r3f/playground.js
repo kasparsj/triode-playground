@@ -71,7 +71,6 @@ const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 const els = {
   main: document.querySelector(".playground-page"),
-  exampleDetails: document.getElementById("example-details"),
   galleryNav: document.querySelector(".nav a[href='../index.html']"),
   exampleSelect: document.getElementById("example-select"),
   exampleAttribution: document.getElementById("example-attribution"),
@@ -698,11 +697,11 @@ async function copySource() {
   }
 }
 
-function syncGalleryLinks() {
+function syncGalleryNav() {
+  if (!els.galleryNav) return;
   const galleryBase = phaseTwo && !bridge ? directAppUrl : location.href;
   const gallery = galleryReturn(new URL(siteHref("../"), galleryBase), new URLSearchParams(location.search));
-  els.exampleDetails.href = gallery.href;
-  if (els.galleryNav) els.galleryNav.href = gallery.href;
+  els.galleryNav.href = gallery.href;
 }
 
 const createControl = (param) => {
@@ -1093,7 +1092,7 @@ const loadExample = (exampleId, options = {}) => {
   els.exampleSelect.value = nextExample.id;
   const metadata = updateSketchDetails(nextExample);
   state.previewImage = metadata && (metadata.hosted ? metadata.image : "../" + metadata.image);
-  syncGalleryLinks();
+  syncGalleryNav();
   renderControls();
   refreshInspection();
   disconnectMandelbrot?.();

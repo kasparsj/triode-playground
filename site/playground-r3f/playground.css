@@ -2,7 +2,7 @@
   padding-top: 30px;
 }
 
-:root:has(meta[name="triode-app-chrome"]) :is(.topbar, .skip-link, #example-details, .playground-heading) {
+:root:has(meta[name="triode-app-chrome"]) :is(.topbar, .skip-link, .playground-heading) {
   display: none;
 }
 
@@ -826,7 +826,7 @@
 
 .playground-page[data-presentation] :is(
   .playground-heading, .playground-selection, .playground-attribution, .playground-panels, .editor-footer,
-  .playground-parameters, .playground-tools, .playground-credits, .preview-header, #example-details,
+  .playground-parameters, .playground-tools, .playground-credits, .preview-header,
   #copy-link-btn, #copy-source-btn, #share-status, #output-inspection,
   [data-enter-presentation], #stage-output-label
 ) {
