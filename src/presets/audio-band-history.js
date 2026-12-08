@@ -15,7 +15,7 @@ export const audioBandHistory = {
   label: 'Audio Band History',
   gallery: {
     order: 2.6, technique: 'Feedback', kind: 'Hydra',
-    source: 'site/playground-r3f/audio-band-history.js',
+    source: 'src/presets/audio-band-history.js',
     description: 'Play an original loop and watch five frequency bands scroll through a feedback trail.',
   },
   params: [],

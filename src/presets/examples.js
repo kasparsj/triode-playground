@@ -303,7 +303,7 @@ stage({ name: "lineloop-thread", key: "lineloop-thread" })
     gallery: {
       order: 1, technique: "Feedback",
       description: "Fold a kaleidoscopic signal back into its own output.",
-      source: "site/playground/examples.js",
+      source: "src/presets/examples.js",
       kind: "Hydra",
     },
     params: [

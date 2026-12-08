@@ -1,8 +1,8 @@
 import { fileURLToPath } from 'node:url';
 import { normalizePath } from 'vite';
 
-const editorPath = '/site/playground-r3f/';
-const editorFile = normalizePath(fileURLToPath(new URL('./index.html', import.meta.url)));
+const editorPath = '/playground/';
+const editorFile = normalizePath(fileURLToPath(new URL('./src/playground/index.html', import.meta.url)));
 
 export function withStandaloneHead(html) {
   return html.replace('<!-- site:head -->', `
@@ -12,6 +12,9 @@ export function withStandaloneHead(html) {
 }
 
 export default {
+  root: fileURLToPath(new URL('./src/', import.meta.url)),
+  publicDir: fileURLToPath(new URL('./public/', import.meta.url)),
+  server: { open: editorPath },
   plugins: [{
     name: 'standalone-playground',
     apply: 'serve',
@@ -23,8 +26,6 @@ export default {
           response.end();
           return;
         }
-        // The build copies site/static into the sibling assets directory.
-        request.url = request.url.replace(/^\/site\/assets\//, '/site/static/');
         next();
       });
     },
@@ -36,8 +37,7 @@ export default {
   resolve: { dedupe: ['three', 'react', 'react-dom', 'gl-mat4', 'meyda'] },
   base: './',
   build: {
+    outDir: fileURLToPath(new URL('./dist/', import.meta.url)),
     target: 'esnext',
-    emptyOutDir: true,
-    rollupOptions: { input: fileURLToPath(new URL('./preview.html', import.meta.url)) },
   },
 };

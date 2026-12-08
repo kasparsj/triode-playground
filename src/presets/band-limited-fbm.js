@@ -6,7 +6,7 @@ export const bandLimitedFbm = {
     order: 4.25,
     technique: 'Textures',
     description: 'Compare regular fBm on the left with band-limited fBm on the right. Watch the fine grain as the two boxes turn and shrink.',
-    source: 'site/playground-r3f/band-limited-fbm.js',
+    source: 'src/presets/band-limited-fbm.js',
   },
   params: [{ name: 'scale', label: 'Noise scale', min: 2, max: 20, step: 1, value: 8 }],
   code: `// Inspired by https://github.com/kasparsj/hy/blob/a9f40c7af4563f07f337dada044c599a543d7c89/src/shaders/fbm/blfbm.frag

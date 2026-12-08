@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Box3, BoxGeometry, Group, InstancedMesh, Matrix4, Mesh, MeshBasicMaterial, SphereGeometry } from 'three';
-import { circleChildren, createInstanceWriter, placeChildren, stackChildren } from '../../site/playground-r3f/cue-layout.js';
+import { circleChildren, createInstanceWriter, placeChildren, stackChildren } from '../../src/playground/cue-layout.js';
 
 describe('cue placement', () => {
   it('stacks transformed nested geometry on the group floor using a measured gap', () => {

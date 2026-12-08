@@ -1,8 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { createSignalFactory } from '../../engine/src/graph/index.js';
 import { tslTransforms } from '../../engine/src/tsl/transforms.js';
-import { bindDrawing, bindTrail } from '../../site/playground-r3f/cue-drawing.js';
-import { bindNumericUniform } from '../../site/playground-r3f/numeric-uniform.js';
+import { bindDrawing, bindTrail } from '../../src/playground/cue-drawing.js';
+import { bindNumericUniform } from '../../src/playground/numeric-uniform.js';
 
 function setup() {
   const outputs = ['o0', 'o1'].map(id => ({ id, setGraph: vi.fn() }));

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright";
 
 const url = process.env.TRIODE_PREVIEW_URL
-  ?? "http://127.0.0.1:8772/site/playground-r3f/preview.html";
+  ?? "http://127.0.0.1:8772/playground/preview.html";
 const browserName = process.argv.includes("--firefox") ? "firefox" : "chromium";
 const launcher = browserName === "firefox" ? firefox : chromium;
 const browser = await launcher.launch({

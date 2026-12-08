@@ -1,6 +1,6 @@
 import { BufferGeometryLoader } from 'three';
 
-import { suzanneAssetUrl } from './source-dependencies.js';
+import { suzanneAssetUrl } from '../shared/source-dependencies.js';
 
 async function loadSuzanne() {
   const geometry = await new BufferGeometryLoader().loadAsync(suzanneAssetUrl);

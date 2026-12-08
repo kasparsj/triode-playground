@@ -8,11 +8,11 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "dev": "vite --config site/playground-r3f/vite.config.mjs --host 127.0.0.1 --open",
+    "dev": "vite --host 127.0.0.1",
     "build": "node scripts/build.mjs",
     "start": "vite preview --host 127.0.0.1 --strictPort",
     "test": "vitest run",
-    "migrate:check-live-keys": "node engine/scripts/migrate/find-unkeyed-live-calls.mjs --strict site/playground/examples.js",
+    "migrate:check-live-keys": "node engine/scripts/migrate/find-unkeyed-live-calls.mjs --strict src/presets/examples.js",
     "test:browser": "node scripts/smoke/browser-playground-share.mjs && node scripts/smoke/browser-playground-preset-recovery.mjs --bundled-chromium && node scripts/smoke/browser-renderer-recovery.mjs http://127.0.0.1:8772/"
   },
   "dependencies": {

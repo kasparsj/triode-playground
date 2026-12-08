@@ -1,6 +1,6 @@
-import { colorCode } from "../static/code-color.js";
-import { mountPresentation } from "../static/live-presentation.js";
-import "../static/live-presentation.css";
+import { colorCode } from "../shared/code-color.js";
+import { mountPresentation } from "../shared/live-presentation.js";
+import "../shared/live-presentation.css";
 
 export function mountEditorPresentation(page, syncPanel) {
   const editor = page.querySelector("#code-editor");

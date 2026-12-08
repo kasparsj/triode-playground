@@ -1,6 +1,6 @@
 import { BufferAttribute } from 'three';
 import { describe, expect, it, vi } from 'vitest';
-import { createHeightSurface, defaultWaterHeight } from '../../site/playground-r3f/cue-deformation.js';
+import { createHeightSurface, defaultWaterHeight } from '../../src/playground/cue-deformation.js';
 
 function setup() {
   const position = new BufferAttribute(new Float32Array(24), 3);

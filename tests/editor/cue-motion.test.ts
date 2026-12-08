@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { Group } from 'three';
-import { applyMotion } from '../../site/playground-r3f/cue-motion.js';
+import { applyMotion } from '../../src/playground/cue-motion.js';
 
 it('integrates live rates and samples wobble and pulse at absolute time', () => {
   const group = new Group();

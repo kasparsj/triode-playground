@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright";
-import { mandelbrotSketchUrl } from "../../site/playground-r3f/example-ports.js";
+import { mandelbrotSketchUrl } from "../../src/presets/example-ports.js";
 
 function observeParameters() {
   window.observeTriodePlayground = (runtime, host, _, { DataUtils }) => {

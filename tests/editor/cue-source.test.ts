@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { compileCue, cueDestinations, cueParameterFootprints } from '../../site/playground-r3f/cue-source.js';
+import { compileCue, cueDestinations, cueParameterFootprints } from '../../src/playground/cue-source.js';
 
 const analysis = (source) => {
   const range = [0, source.length];
