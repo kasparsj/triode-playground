@@ -8,6 +8,7 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "dev": "vite --config site/playground-r3f/vite.config.mjs --host 127.0.0.1 --open",
     "build": "node scripts/build.mjs",
     "start": "vite preview --host 127.0.0.1 --strictPort",
     "test": "vitest run",

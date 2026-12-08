@@ -3,7 +3,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
-import config from '../site/playground-r3f/vite.config.mjs';
+import config, { withStandaloneHead } from '../site/playground-r3f/vite.config.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const editor = path.join(root, 'site/playground-r3f');
@@ -57,10 +57,7 @@ if (!hosted) {
   await cp(path.join(root, 'site/static/standalone.css'), path.join(assets, 'standalone.css'));
   await cp(path.join(root, 'site/static/fonts'), path.join(assets, 'fonts'), { recursive: true });
   await cp(path.join(root, 'site/static/examples'), path.join(assets, 'examples'), { recursive: true });
-  html = html.replace('<!-- site:head -->', `
-    <meta name="triode-hosted-site" content="https://triode.live/">
-    <link rel="stylesheet" href="../assets/standalone.css" />
-  `);
+  html = withStandaloneHead(html);
   await writeFile(path.join(root, 'dist/index.html'), '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=./playground/"><title>Triode Playground</title><a href="./playground/">Open Triode Playground</a>\n');
 }
 await writeFile(index, html);
