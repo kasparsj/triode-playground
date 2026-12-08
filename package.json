@@ -13,7 +13,7 @@
     "start": "vite preview --host 127.0.0.1 --strictPort",
     "test": "vitest run",
     "migrate:check-live-keys": "node engine/scripts/migrate/find-unkeyed-live-calls.mjs --strict src/presets/examples.js",
-    "test:browser": "node scripts/smoke/browser-playground-share.mjs && node scripts/smoke/browser-playground-preset-recovery.mjs --bundled-chromium && node scripts/smoke/browser-renderer-recovery.mjs http://127.0.0.1:8772/"
+    "test:browser": "node scripts/smoke/browser-playground-share.mjs && node scripts/smoke/browser-playground-preset-recovery.mjs --bundled-chromium && node scripts/smoke/browser-renderer-recovery.mjs && node scripts/smoke/browser-editor-library.mjs"
   },
   "dependencies": {
     "gl-mat4": "^1.2.0",

@@ -1,5 +1,9 @@
 export function mountPresentation(root, enter, onChange, preserveView) {
+  const document = root.ownerDocument;
+  const window = document.defaultView;
   const exit = root.querySelector("[data-exit-presentation]");
+  const listeners = new AbortController();
+  const options = { signal: listeners.signal };
   let session;
 
   function finish() {
@@ -38,7 +42,7 @@ export function mountPresentation(root, enter, onChange, preserveView) {
   enter.addEventListener("click", () => {
     if (session) return;
     const siblings = [];
-    for (let branch = root; branch !== document.body; branch = branch.parentElement) {
+    for (let branch = root; branch !== document.body && branch.parentElement; branch = branch.parentElement) {
       for (const sibling of branch.parentElement.children) {
         if (sibling === branch || sibling.inert) continue;
         sibling.inert = true;
@@ -56,13 +60,15 @@ export function mountPresentation(root, enter, onChange, preserveView) {
     exit.focus({ preventScroll: true });
     try {
       // Enter is a user gesture. The page overlay is already usable if denied.
-      void root.requestFullscreen?.().catch(() => {});
+      void root.requestFullscreen?.().then(() => {
+        if (listeners.signal.aborted && document.fullscreenElement === root) return document.exitFullscreen();
+      }).catch(() => {});
     } catch {
       // Some environments reject fullscreen synchronously.
     }
-  });
+  }, options);
 
-  exit.addEventListener("click", () => close());
+  exit.addEventListener("click", () => close(), options);
   document.addEventListener("fullscreenchange", () => {
     if (document.fullscreenElement === root) {
       if (!session) {
@@ -72,7 +78,7 @@ export function mountPresentation(root, enter, onChange, preserveView) {
       root.dataset.presentation = "native";
       if (!root.contains(document.activeElement)) exit.focus({ preventScroll: true });
     } else if (session && root.dataset.presentation === "native") finish();
-  });
+  }, options);
 
   function handleKey(event) {
     if (event.isComposing) return;
@@ -91,6 +97,9 @@ export function mountPresentation(root, enter, onChange, preserveView) {
       }
     }
   }
-  window.addEventListener("pagehide", () => close(false));
-  return { close, get active() { return Boolean(session); } };
+  window.addEventListener("pagehide", () => close(false), options);
+  return () => {
+    close(false);
+    listeners.abort();
+  };
 }

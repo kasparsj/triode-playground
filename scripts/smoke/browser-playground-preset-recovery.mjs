@@ -135,7 +135,7 @@ const checkTrailSwitch = async (browser, baseUrl) => {
 };
 
 
-const url = new URL(process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/playground/");
+const url = new URL(process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/");
 const bundledChromium = process.argv.includes("--bundled-chromium");
 if (bundledChromium) url.searchParams.set("backend", "webgl2");
 const useFirefox = process.argv.includes("--firefox");

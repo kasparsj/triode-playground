@@ -9,7 +9,7 @@ const browser = await (browserName === "firefox" ? firefox : chromium).launch(
   browserName === "chromium" ? { channel: "chrome" } : { firefoxUserPrefs: { "dom.webgpu.enabled": false, "webgl.force-enabled": true } },
 );
 const page = await browser.newPage({ viewport: { width: 1280, height: 980 } });
-const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/playground/";
+const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/";
 const evidence = process.env.TRIODE_REHEARSAL_OUTPUT ?? ".omx/evidence/triode-playground-r3f";
 await mkdir(evidence, { recursive: true });
 await page.addInitScript(() => {

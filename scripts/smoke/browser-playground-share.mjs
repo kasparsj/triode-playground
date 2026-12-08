@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
 
-const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/playground/";
+const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/";
 const browser = await chromium.launch({ args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
 try {
   const author = await browser.newPage({ viewport: { width: 1200, height: 900 } });

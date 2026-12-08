@@ -5,7 +5,7 @@ import path from "node:path";
 import { chromium } from "playwright";
 
 const playground =
-  process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/playground/";
+  process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/";
 const directory =
   process.env.TRIODE_PRIMITIVES_OUTPUT ??
   ".omx/evidence/composable-drawing/capture";
