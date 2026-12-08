@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { compileCue } from '../../site/playground-r3f/cue-source.js';
+import { compileCue } from '../../src/playground/cue-source.js';
 
 type TextureRead = [() => object, string[]?, boolean?];
 

@@ -1,24 +1,24 @@
 import { DataUtils, Mesh } from 'three';
-import { playgroundExamples as legacyExamples } from "../playground/examples.js";
+import { playgroundExamples as legacyExamples } from "../presets/examples.js";
 import Triode from "../../engine/src/triode-synth.js";
 import { createSceneHost } from "./scene-host.jsx";
 import { cueDestinations, cueParameterFootprints, cueRange } from "./cue-source.js";
 import { cueErrorLocation, runCue } from "./cue-runner.js";
-import { editorExamples } from "./example-ports.js";
-import { audioBandHistory, createAudioBandControls } from "./audio-band-history.js";
+import { editorExamples } from "../presets/example-ports.js";
+import { audioBandHistory, createAudioBandControls } from "../presets/audio-band-history.js";
 import { cueError } from "./cue-bindings.js";
 import { readComponentOverrides } from "./cue-parameters.js";
 import { mountEditorPresentation } from "./editor-presentation.js";
-import { galleryReturn } from "../static/gallery-navigation.js";
+import { galleryReturn } from "../shared/gallery-navigation.js";
 import {
   canonicalAppUrl, createPreviewCapture, createRendererBridge, draftKey, frameKey, packDraftUrl, presentationOnEntry, privateOnEntry,
   reviewKey, reviewOnEntry, sameRevisionSnapshot, unpackDraftUrl,
-} from "../static/phase-two-bridge.js";
+} from "../shared/phase-two-bridge.js";
 import {
   configureMandelbrotZoom, connectMandelbrotNavigation, createMandelbrotLandmarks,
 } from "./mandelbrot-navigation.js";
-import { threejsExampleSource } from "./threejs-source.js";
-import { archiveRevision, projectSourceHref, sketchMetadata } from "./sketch-metadata.js";
+import { threejsExampleSource } from "../presets/threejs-source.js";
+import { archiveRevision, projectSourceHref, sketchMetadata } from "../presets/sketch-metadata.js";
 
 const defaultExample = editorExamples.find(({ id }) => id === "textured-box-jsx");
 const newSketch = { label: "New sketch", id: "", code: "", params: [] };
@@ -969,7 +969,7 @@ function updateSketchDetails(example) {
   setLink("archive-demo-link", archive && siteHref("../legacy-playground/examples/" + archive.replace(/\.js$/, ".html")));
   setLink("archive-source-link", archive && `https://github.com/kasparsj/triode/blob/${archiveRevision}/examples/${archive}`);
   setLink("component-source-link", componentGuide &&
-    projectSourceHref(sourceTreeUrl, "site/playground-r3f/components/" + componentGuide.source));
+    projectSourceHref(sourceTreeUrl, "src/playground/components/" + componentGuide.source));
   const guide = componentGuide ? "../docs/reference/playground-components.html#" + componentGuide.section
     : example.id === terrainPilotId ? "../docs/playground.html#terrain-component-pilot" : null;
   setLink("component-guide-link", guide && siteHref(guide));
@@ -1219,7 +1219,7 @@ async function runSketch(gesture, event) {
   const wholeSource = range[0] === 0 && range[1] === source.length;
   const pinDefaults = privateSnapshot?.source === (state.rawCode ?? source);
   const isPreset = preset && wholeSource &&
-    (source === preset.code.trimStart() || source === preset.previousCode?.trimStart());
+    (source === preset.code.trimStart() || preset.previousCodes?.some((code) => source === code.trimStart()));
   const { retainedCues } = paramOwner;
   let lease;
   clearError();

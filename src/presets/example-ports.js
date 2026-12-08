@@ -1,6 +1,6 @@
-import { playgroundExamples } from '../playground/examples.js';
-import { columnFieldControls, terrainSurfaceControls } from './components/control-schemas.js';
-import { componentParameterDefaults } from './cue-parameters.js';
+import { playgroundExamples } from './examples.js';
+import { columnFieldControls, terrainSurfaceControls } from '../playground/components/control-schemas.js';
+import { componentParameterDefaults } from '../playground/cue-parameters.js';
 import { audioBandHistory } from './audio-band-history.js';
 import { bandLimitedFbm } from './band-limited-fbm.js';
 import { afterimage } from './threejs/afterimage.js';
@@ -348,7 +348,7 @@ render(o0);
     gallery: {
       order: 7, technique: 'Textures',
       description: 'Wire two terrain surfaces to shared Hydra inputs and feed the scene back into Hydra.',
-      source: 'site/playground-r3f/components/terrain-surface.jsx',
+      source: 'src/playground/components/terrain-surface.jsx',
     },
     params: [],
     retireOnPresetSwitch: true,

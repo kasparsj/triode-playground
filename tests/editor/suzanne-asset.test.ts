@@ -1,6 +1,6 @@
 import { BoxGeometry, Mesh, Scene } from 'three';
 import { expect, it, vi } from 'vitest';
-import { createSuzanneAsset } from '../../site/playground-r3f/suzanne-asset.js';
+import { createSuzanneAsset } from '../../src/playground/suzanne-asset.js';
 
 const settle = () => Promise.resolve().then(() => Promise.resolve());
 

@@ -1,7 +1,7 @@
-import { componentParameterDefaults } from '../cue-parameters.js';
+import { componentParameterDefaults } from '../../playground/cue-parameters.js';
 import {
   legacyWaveControls, legacyWaveSceneState, normalizeWaveControls, stockWaveName, usesLegacyWaveControls, wavesControls,
-} from '../waves-controls.js';
+} from '../../playground/waves-controls.js';
 
 export const pointsWaves = {
   id: "points-waves-jsx",

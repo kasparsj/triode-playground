@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Color, Vector4 } from 'three';
 import Output, { resolveTexture } from '../../engine/src/output.js';
-import { planFeedbackSeeds, requireEarlierSeedSource } from '../../site/playground-r3f/feedback-seed.js';
-import { stageCandidateFrame, validateCandidateFrame } from '../../site/playground-r3f/output-frame.js';
+import { planFeedbackSeeds, requireEarlierSeedSource } from '../../src/playground/feedback-seed.js';
+import { stageCandidateFrame, validateCandidateFrame } from '../../src/playground/output-frame.js';
 
 const graph = { passes: [{}] };
 

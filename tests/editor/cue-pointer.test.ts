@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { createCuePointer } from '../../site/playground-r3f/cue-pointer.js';
+import { createCuePointer } from '../../src/playground/cue-pointer.js';
 
 it('uses one canvas listener pair while owned and resets on leave or final retirement', async () => {
   const handlers = new Map();

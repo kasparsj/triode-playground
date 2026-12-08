@@ -13,13 +13,15 @@ npm ci
 npm run dev
 ```
 
-Vite opens the live-reload editor in your browser. You can also use [http://127.0.0.1:5173/](http://127.0.0.1:5173/) or the URL Vite prints if it picks a different port.
+Vite opens the live-reload editor at [/playground/](http://127.0.0.1:5173/playground/). The root URL Vite prints redirects to the editor.
 
 Choose a preset or New sketch, then use **Run** for the selected range or current cue. Use Ctrl+Shift+Enter to run the whole buffer. A link from **Copy link** opens with the draft loaded for review. Select Run to execute it.
 
 The editor runs locally with no account, site checkout, or API. Some presets fetch attributed upstream assets or load external sketches. The editor uses WebGPU when available and supports WebGL 2. Add `?backend=webgl2` to force WebGL 2.
 
 Run `git submodule update --init` if you cloned without the engine or changed branches. The engine is pinned as source because the editor uses internal scene and output primitives. Install dependencies at the Playground root.
+
+The editor and scene runtime live in `src/playground/`, examples in `src/presets/`, and shared helpers and the hosted renderer bridge in `src/shared/`. Vite serves `public/assets/` directly for local development.
 
 ## Verify
 

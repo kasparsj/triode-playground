@@ -1,5 +1,5 @@
 // Adapted from Three.js r157 webgl_buffergeometry_drawrange by fernandojsg.
-// License: site/static/licenses/threejs-r157.txt
+// License: public/assets/licenses/threejs-r157.txt
 import React, { useLayoutEffect, useMemo, useRef } from 'react';
 import {
   AdditiveBlending, BoxGeometry, Color, DynamicDrawUsage, EdgesGeometry,

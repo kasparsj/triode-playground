@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
-import { createCueAdmission } from '../../site/playground-r3f/cue-admission.js';
-import { cueErrorLocation, evaluateNamedCue, runCue } from '../../site/playground-r3f/cue-runner.js';
-import { cueParameterFootprints, cueRange } from '../../site/playground-r3f/cue-source.js';
+import { createCueAdmission } from '../../src/playground/cue-admission.js';
+import { cueErrorLocation, evaluateNamedCue, runCue } from '../../src/playground/cue-runner.js';
+import { cueParameterFootprints, cueRange } from '../../src/playground/cue-source.js';
 
 function harness(makeScope: () => object = () => ({ o0: 'o0', o1: 'o1' })) {
   const admission = createCueAdmission();

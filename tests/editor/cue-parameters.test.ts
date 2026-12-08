@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   createCueParameters, initializeComponentStates, prepareComponentParameters, readComponentOverrides,
-} from '../../site/playground-r3f/cue-parameters.js';
+} from '../../src/playground/cue-parameters.js';
 import {
   createWaveState, normalizeWaveControls, usesLegacyWaveControls, wavesControls,
-} from '../../site/playground-r3f/waves-controls.js';
+} from '../../src/playground/waves-controls.js';
 
 const job = (paramScope, ...outputs) => ({
   paramScope, graphs: new Map(outputs.map(output => [output, {}])), liveReaders: new Map(),

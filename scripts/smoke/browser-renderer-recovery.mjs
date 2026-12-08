@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { chromium, firefox } from "playwright";
-import { editorExamples } from "../../site/playground-r3f/example-ports.js";
+import { editorExamples } from "../../src/presets/example-ports.js";
 
 const locationArg = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
 if (!locationArg)

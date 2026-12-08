@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright";
-import { editorExamples } from "../../site/playground-r3f/example-ports.js";
+import { editorExamples } from "../../src/presets/example-ports.js";
 
 const PAGE_TIMEOUT_MS = 45000;
 
