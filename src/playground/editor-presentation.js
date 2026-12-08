@@ -3,9 +3,12 @@ import { mountPresentation } from "../shared/live-presentation.js";
 import "../shared/live-presentation.css";
 
 export function mountEditorPresentation(page, syncPanel) {
+  const document = page.ownerDocument;
   const editor = page.querySelector("#code-editor");
   const field = editor.parentElement;
   const highlight = field.querySelector(".editor-highlight");
+  const listeners = new AbortController();
+  const options = { signal: listeners.signal };
   let composing = false;
   let recordedScroll = { top: 0, left: 0 };
   let width = editor.clientWidth;
@@ -79,23 +82,29 @@ export function mountEditorPresentation(page, syncPanel) {
     syncSize();
   }
 
-  editor.addEventListener("input", updateHighlight);
-  editor.addEventListener("scroll", syncScroll, { passive: true });
+  editor.addEventListener("input", updateHighlight, options);
+  editor.addEventListener("scroll", syncScroll, { ...options, passive: true });
   editor.addEventListener("compositionstart", () => {
     composing = true;
     delete field.dataset.highlighted;
-  });
+  }, options);
   editor.addEventListener("compositionend", () => {
     composing = false;
     updateHighlight();
-  });
-  new ResizeObserver(() => {
+  }, options);
+  const resizeObserver = new ResizeObserver(() => {
     if (editor.clientWidth !== width || editor.clientHeight !== height) restoreScroll(recordedScroll);
-  }).observe(editor);
-  mountPresentation(page, page.querySelector("[data-enter-presentation]"), syncPanel, preserveScroll);
+  });
+  resizeObserver.observe(editor);
+  const disposePresentation = mountPresentation(page, page.querySelector("[data-enter-presentation]"), syncPanel, preserveScroll);
   return {
     updateHighlight,
     preserveScroll,
+    dispose() {
+      disposePresentation();
+      listeners.abort();
+      resizeObserver.disconnect();
+    },
     revealRange([start, end]) {
       editor.focus({ preventScroll: true });
       // Collapsing at the start first scrolls the native textarea to the cue.

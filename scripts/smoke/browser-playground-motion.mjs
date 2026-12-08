@@ -6,7 +6,7 @@ import path from "node:path";
 import { chromium } from "playwright";
 
 const directory = process.env.TRIODE_REHEARSAL_OUTPUT ?? ".omx/evidence/mesh-motion";
-const base = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/playground/";
+const base = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/";
 await mkdir(directory, { recursive: true });
 const browser = await chromium.launch({ channel: "chrome" });
 const near = (a, b) => assert.ok(Math.abs(a - b) < 0.00001, `${a} vs ${b}`);

@@ -7,7 +7,7 @@ function observePlayground() {
   const requestFrame = window.requestAnimationFrame.bind(window);
   const cancelFrame = window.cancelAnimationFrame.bind(window);
   window.requestAnimationFrame = (callback) => {
-    const owned = /\/playground\/assets\/[^\s)]+\.js/.test(new Error().stack ?? "");
+    const owned = /\/assets\/[^/\s)]+\.js/.test(new Error().stack ?? "");
     const id = requestFrame((time) => {
       pendingFrames.delete(id);
       callback(time);
@@ -158,7 +158,7 @@ function observePlayground() {
 }
 
 const url = process.env.TRIODE_PLAYGROUND_URL
-  ?? "http://127.0.0.1:8772/playground/";
+  ?? "http://127.0.0.1:8772/";
 const browserName = process.argv.includes("--firefox") ? "firefox" : "chromium";
 const launcher = browserName === "firefox" ? firefox : chromium;
 const browser = await launcher.launch({

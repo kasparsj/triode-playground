@@ -122,3 +122,18 @@ pre code {
   width: min(1280px, calc(100% - clamp(40px, 11.11vw, 160px)));
   margin-inline: auto;
 }
+
+.playground-source-note {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-block: 20px;
+  padding-top: 10px;
+  border-block-start: 1px solid var(--line);
+  color: var(--ink-muted);
+  font-size: 0.8rem;
+}
+
+.playground-source-note a {
+  color: inherit;
+}

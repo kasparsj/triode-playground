@@ -28,5 +28,5 @@ jobs:
           server=$!
           trap 'kill "$server"' EXIT
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent \
-            http://127.0.0.1:8772/playground/ --output /dev/null
+            http://127.0.0.1:8772/ --output /dev/null
           npm run test:browser

@@ -94,7 +94,7 @@ function observeParameters() {
 }
 
 const url =
-  process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/playground/";
+  process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/";
 const useFirefox = process.argv.includes("--firefox");
 const headed = process.argv.includes("--headed");
 const forceWebGL = useFirefox || process.argv.includes("--force-webgl2");

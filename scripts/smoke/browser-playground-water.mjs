@@ -8,7 +8,7 @@ import { chromium } from "playwright";
 const directory =
   process.env.TRIODE_REHEARSAL_OUTPUT ?? ".omx/evidence/dynamic-water";
 const base =
-  process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8779/playground/";
+  process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8779/";
 const formula = "0.35 * Math.sin(i / 5 + (t + i) / 7)";
 const revisedFormula = formula.replace("i / 5", "i / 9");
 const preset = "dynamic-water-geometry-jsx";

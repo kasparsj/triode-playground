@@ -4,12 +4,8 @@ import path from "node:path";
 import { chromium, firefox } from "playwright";
 import { editorExamples } from "../../src/presets/example-ports.js";
 
-const locationArg = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
-if (!locationArg)
-  throw new Error(
-    "Provide the URL of a served site build, including the project or version root.",
-  );
-const root = new URL(locationArg.replace(/\/?$/, "/"));
+const root = new URL(process.argv.slice(2).find((arg) => !arg.startsWith("--"))
+  ?? process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/");
 const browserType = process.argv.includes("--firefox") ? firefox : chromium;
 const screenshotDir = process.env.TRIODE_PRESENTATION_SCREENSHOTS;
 const preset = editorExamples.find(({ id }) => id === "textured-box-jsx");
@@ -88,7 +84,8 @@ async function rendererRecovery(browser, backend = "webgl2") {
       window.releaseMedia = () => resolve(stream);
     });
   }, webgl);
-  const url = new URL(`playground/index.html?example=${preset.id}`, root);
+  const url = new URL(root);
+  url.searchParams.set("example", preset.id);
   url.searchParams.set("params", '{"frequency":13}');
   try {
     const page = await context.newPage();
@@ -97,7 +94,7 @@ async function rendererRecovery(browser, backend = "webgl2") {
     const retry = page.locator("#retry-renderer-btn");
     const editor = page.locator("#code-editor");
     if (webgl) {
-      await page.goto(new URL("playground/", root).href);
+      await page.goto(root.href);
       await page.evaluate(() => window.sessionStorage.setItem("test-block-renderer", "1"));
       await page.goto(url.href);
       await error.waitFor();
