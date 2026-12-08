@@ -1,8 +1,10 @@
 import { fileURLToPath } from 'node:url';
 import { normalizePath } from 'vite';
+import { readSourceAttribution, stampSourceAttribution } from './scripts/source-attribution.mjs';
 
 const editorPath = '/playground/';
 const editorFile = normalizePath(fileURLToPath(new URL('./src/playground/index.html', import.meta.url)));
+let devAttribution;
 
 export function withStandaloneHead(html) {
   return html.replace('<!-- site:head -->', `
@@ -15,10 +17,12 @@ export default {
   root: fileURLToPath(new URL('./src/', import.meta.url)),
   publicDir: fileURLToPath(new URL('./public/', import.meta.url)),
   server: { open: editorPath },
+  preview: { open: false },
   plugins: [{
     name: 'standalone-playground',
     apply: 'serve',
     configureServer(server) {
+      devAttribution = readSourceAttribution(fileURLToPath(new URL('./', import.meta.url)));
       server.middlewares.use((request, response, next) => {
         const [pathname] = request.url.split('?', 1);
         if (pathname === '/') {
@@ -30,7 +34,8 @@ export default {
       });
     },
     transformIndexHtml(html, { filename }) {
-      if (normalizePath(filename) === editorFile) return withStandaloneHead(html);
+      if (normalizePath(filename) === editorFile)
+        return withStandaloneHead(stampSourceAttribution(html, devAttribution));
     },
   }],
   define: { global: 'globalThis' },

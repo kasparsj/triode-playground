@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
-import { drawRange } from "../../src/presets/threejs/draw-range.js";
 
 const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8772/playground/";
 const browser = await chromium.launch({ args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
@@ -34,11 +34,12 @@ try {
   assert.equal(await recipient.evaluate(() => window.shareRuns), 1);
   console.log("Standalone share link restored draft text in a fresh context and ran only on command.");
 
-  const componentSource = "src/playground/components/particle-links.jsx";
-  assert.ok(drawRange.code.includes(componentSource));
-  for (const previousSource of [
-    "site/playground-r3f/particle-links.jsx",
-    "site/playground-r3f/components/particle-links.jsx",
+  const historicalCue = await readFile(
+    new URL("../../tests/fixtures/draw-range-before-reorganization.txt", import.meta.url), "utf8",
+  );
+  for (const code of [
+    historicalCue,
+    historicalCue.replace("site/playground-r3f/particle-links.jsx", "site/playground-r3f/components/particle-links.jsx"),
   ]) {
     const historical = await browser.newPage();
     try {
@@ -54,9 +55,8 @@ try {
           };
         };
       });
-      const code = drawRange.code.trimStart().replace(componentSource, previousSource);
       const link = new URL(url);
-      link.searchParams.set("example", drawRange.id);
+      link.searchParams.set("example", "draw-range-jsx");
       link.searchParams.set("backend", "webgl2");
       link.searchParams.set("code", code);
       link.searchParams.set("params", JSON.stringify({ distance: 0.6 }));
