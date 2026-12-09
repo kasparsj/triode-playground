@@ -338,13 +338,13 @@ function installProbe([centerX, markerX, controlX]) {
         }
       }
       if (verticalCapture) {
-        const { resolve, reject } = verticalCapture;
+        const { resolve, reject, fractions } = verticalCapture;
         verticalCapture = undefined;
-        Promise.all([0.25, 0.75].map(async (fraction) => {
+        Promise.all(fractions.map(async (fraction) => {
           const stage = point(new Uint8Array(stageRow(canvas, fraction)), 0.5);
           const { rgba, y } = await outputRow(renderer, args[1], DataUtils.fromHalfFloat, fraction);
           return { fraction, stage, source: point(new Uint8Array(rgba), 0.5), y };
-        })).then((rows) => resolve({ ...event, rows }), reject);
+        })).then((rows) => resolve({ ...event, height: canvas.height, rows }), reject);
       }
       if (trace) {
         event.scene = host.inspect(runtime.o[2]);
@@ -425,12 +425,12 @@ function installProbe([centerX, markerX, controlX]) {
         return snapshot(finished);
       },
       snapshot,
-      verticalControl: () => new Promise((resolve, reject) => { verticalCapture = { resolve, reject }; }),
+      verticalControl: (fractions) => new Promise((resolve, reject) => { verticalCapture = { fractions, resolve, reject }; }),
       firstAfterRejection() {
         const rejectedAt = trace.inputs[0]?.rejection?.at;
         if (rejectedAt === undefined) return undefined;
         const event = trace.frames.find(({ at }) => at > rejectedAt);
-        if (event?.readback === "pending") return undefined;
+        if (event?.readback === "pending" || event?.maskRead === "pending") return undefined;
         return event;
       },
       disposeReader: () => reader.dispose(),
@@ -562,14 +562,26 @@ try {
   }
   const nextDraw = (frame) => page.waitForFunction((number) => window.timingProbe.last().frame > number, frame);
   async function checkVerticalAlignment() {
+    const sample = async (fractions) => {
+      const control = await page.evaluate((points) => window.timingProbe.verticalControl(points), fractions);
+      (log.verticalControls ??= []).push(control);
+      assert.equal(control.display, "o1");
+      for (const { fraction, stage, source, y } of control.rows) {
+        const row = Math.floor(control.height * fraction);
+        assert.equal(y, backend === "webgl2" ? control.height - 1 - row : row);
+        assert.ok(stage.every((channel, index) => Math.abs(channel - source[index]) <= 2));
+      }
+      return control;
+    };
     await invoke("gradient(0).out(o1); render(o1);");
-    const control = await page.evaluate(() => window.timingProbe.verticalControl());
-    (log.verticalControls ??= []).push(control);
-    assert.equal(control.display, "o1");
-    assert.ok(Math.abs(control.rows[0].stage[1] - control.rows[1].stage[1]) >= 100);
-    for (const { stage, source } of control.rows) {
-      assert.ok(stage.every((channel, index) => Math.abs(channel - source[index]) <= 2));
-    }
+    const gradient = await sample([0.25, 0.75]);
+    assert.ok(Math.abs(gradient.rows[0].stage[1] - gradient.rows[1].stage[1]) >= 100);
+    const { height } = gradient;
+    const boundary = Math.floor(height / 4);
+    const level = 0.7154 * (1 - boundary / height);
+    await invoke("gradient(0).color(0, 1, 0).thresh(" + level + ", 0).out(o1);");
+    const step = await sample([(boundary - 0.5) / height, (boundary + 0.5) / height]);
+    assert.deepEqual(step.rows.map(({ stage }) => stage), [[255, 255, 255, 255], [0, 0, 0, 255]]);
   }
 
   await openFreshPage();
@@ -616,8 +628,11 @@ try {
   const ink = ([red, green, blue]) => red >= 96 && green >= 96 && blue <= 60;
   const blueControl = ([red, green, blue, alpha]) => alpha === 255 && red <= 14 && green <= 27
     && blue <= 143 && blue >= 2 * Math.max(red, green);
-  const retainsMarker = ({ scene, pixels, exposed, display }, commit) => exposed && display === "o0"
-    && scene.commit === commit && pixels?.[0][0] - Math.max(pixels?.[0][1], pixels?.[0][2]) >= 48 && ink(pixels[1]);
+  const opaqueRed = ([red, green, blue, alpha]) => alpha === 255 && red >= 96 && red - Math.max(green, blue) >= 48;
+  const retainsMarker = ({ scene, pixels, exposed, display, masks, producers }, commit) => exposed && display === "o0"
+    && scene.commit === commit && producers && masks && pixels
+    && opaqueRed(pixels[0]) && opaqueRed(masks.center) && ink(pixels[1]) && masks.marker[3] < 8
+    && blueControl(masks.background) && blueControl(masks.behindCenter) && blueControl(masks.side) && blueControl(pixels[2]);
   function recordImage(name, receipt, match) {
     (log.screenshots ??= []).push({ ...receipt, measuredFrame: match.frame });
     const { draw, pixels } = receipt.after;
