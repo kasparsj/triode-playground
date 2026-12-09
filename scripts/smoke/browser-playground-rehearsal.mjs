@@ -206,8 +206,8 @@ renderScene(<>
   const sameGraph = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   async function cue(second, label, source, expected = "Scene committed", verify = () => {}) {
     // Arm before the scheduled cue so both sides of the edit contain stage-bound rows.
-    await at(second - 0.1);
-    await page.evaluate(() => window.rehearsalCapture.arm(100));
+    await at(second - (expected === "Parse:" ? 0.5 : 0.1));
+    await page.evaluate(() => window.rehearsalCapture.arm(140));
     await at(second);
     await editor.fill(source);
     const before = await state();
@@ -232,7 +232,8 @@ renderScene(<>
       assert.equal(input.hostStartedAt, undefined);
       assert.match(input.rejection.message, /^Parse:/);
     }
-    await drawAfter((await state()).frame, 16);
+    const followingDraws = label === "Foreground composite with trails" || expected === "Parse:" ? 54 : 16;
+    await drawAfter((await state()).frame, followingDraws);
     const raw = await page.evaluate(() => window.rehearsalCapture.finish());
     const record = { label, input, initiated, status: message, before, frames: raw };
     records.push(record);
@@ -254,6 +255,7 @@ renderScene(<>
     const after = verify(pre, candidates, frames) ?? candidates[0];
     record.firstSubmittedFrame = Number.isFinite(commit) ? candidates[0].frame : null;
     record.match = after.frame;
+    if (after.trail) record.trail = after.trail;
     assert.ok(after, label);
     assert.ok(after.frame > before.frame);
     assert.ok(after.presentedAt >= input.at);
@@ -282,18 +284,27 @@ renderScene(<>
     return match;
   };
   const previousFrame = (frames, event) => frames.find(({ frame }) => frame === event.frame - 1);
-  const retainedTrail = (event, frames) => {
+  const retainedTrail = (event, frames, requireVacated = true) => {
     const prev = previousFrame(frames, event);
     const earlier = prev && previousFrame(frames, prev);
     if (!earlier || event.display !== "o0") return false;
     return someX(event, (x) => {
       const current = point(event.pixels, x);
-      const plain = output(prev, 1, x);
+      const background = output(prev, 1, x);
       const older = output(prev, 0, x);
       const occupied = output(earlier, 2, x);
+      const vacated = output(prev, 2, x);
+      const alpha = vacated[3] / 255;
+      const plain = Array.from(background, (value, i) => i === 3 ? Math.min(255, value + vacated[3])
+        : value * (1 - alpha) + vacated[i] * alpha);
       const expected = Array.from(plain, (value, i) => value * 0.85 + older[i] * 0.15);
-      return occupied[3] > 230 && output(prev, 2, x)[3] < 8 && output(event, 2, x)[3] < 8
-        && !near(current, plain, 7) && near(current, expected, 7) && nearStage(event, 0, x);
+      if (older[3] <= 230) return false;
+      if (requireVacated && (occupied[3] <= 230 || vacated[3] >= 8 || output(event, 2, x)[3] >= 8)) return false;
+      if (near(current, plain, 4) || !near(current, expected, 2) || !nearStage(event, 0, x)) return false;
+      event.trail = { x, occupiedFrame: earlier.frame, historyFrame: prev.frame, presentFrame: event.frame,
+        stage: [...current], noHistory: [...plain], previousComposite: [...older],
+        occupied: [...occupied], vacated: [...vacated], expected };
+      return true;
     });
   };
 
@@ -367,8 +378,9 @@ renderScene(<>
       && event.scene.mesh === prior.scene.mesh && event.scene.camera === prior.scene.camera && event.display === prior.display));
     assert.ok(after.some((event) => event.scene.rotation !== prior.scene.rotation
       && !event.outputs[2].rgba.equals(prior.outputs[2].rgba)));
-    assert.ok(before.some((event) => retainedTrail(event, frames)));
-    return requireMatch(after, (event) => retainedTrail(event, frames), "The retained composite keeps its trail after the parse rejection");
+    assert.ok(before.some((event) => retainedTrail(event, frames, false)));
+    return requireMatch(after, (event) => retainedTrail(event, frames, false),
+      "The retained composite keeps its history after the parse rejection");
   });
   await at(60);
   await page.evaluate(() => {
