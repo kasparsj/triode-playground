@@ -571,8 +571,11 @@ try {
     assert.ok(during.some(({ scene }) => scene.rotation !== during[0].scene.rotation));
     assert.ok(new Set(during.map(({ pixels }) => pixels[1].join(","))).size > 1, "History must change through rejection");
     const masks = during.filter(({ masks }) => masks);
+    const beforeMask = trace.frames.findLast(({ at, masks, scene }) => masks && at < failure.from
+      && scene.commit === retained.scene.commit);
     const blueControl = ([red, green, blue, alpha]) => blue >= 2 * Math.max(red, green) && alpha === 255;
-    assert.ok(masks.length >= 2 && masks.every(({ masks, pixels }) => masks.center[3] > 240 && masks.marker[3] < 8
+    assert.ok(beforeMask && masks.length >= 1
+      && [beforeMask, ...masks].every(({ masks, pixels }) => masks.center[3] > 240 && masks.marker[3] < 8
       && !ink(masks.background) && blueControl(masks.side) && blueControl(pixels[2])),
     "The history marker is outside the foreground and absent from the source background and control region");
     assert.equal(corrected.scene.commit, trace.inputs[1].result);
