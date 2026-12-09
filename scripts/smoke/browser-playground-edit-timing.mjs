@@ -256,6 +256,12 @@ function installProbe() {
       const x = Math.floor(pixels.length / 4 * fraction) * 4;
       return Array.from(pixels.subarray(x, x + 4));
     }
+    function screenshot(event) {
+      const row = new Uint8Array(window.stageEvidence.stageRow(canvas));
+      return { frame: event.frame, at: event.at, display: event.display,
+        commit: host.inspect(runtime.o[2]).commit,
+        pixels: [0.5, 0.11, 0.89].map((x) => point(row, x)), png: canvas.toDataURL("image/png") };
+    }
     presentation.draw = (...args) => {
       measuringStage = true;
       const previousSubmissions = completedSubmissions;
@@ -301,13 +307,15 @@ function installProbe() {
           }
         }
       }
+      const gate = trace?.gates.at(-1);
+      if (trace?.heldScreenshot && !trace.heldImage && gate
+        && event.at >= gate.preparedAt + 100 && event.at < gate.scheduledAt) {
+        trace.heldImage = screenshot(event);
+      }
       if (corroborate) {
         const resolve = corroborate;
         corroborate = undefined;
-        const row = new Uint8Array(window.stageEvidence.stageRow(canvas));
-        resolve({ frame: event.frame, at: event.at, display: event.display,
-          commit: host.inspect(runtime.o[2]).commit,
-          pixels: [0.5, 0.11, 0.89].map((x) => point(row, x)), png: canvas.toDataURL("image/png") });
+        resolve(screenshot(event));
       }
       previous = event;
       return result;
@@ -318,8 +326,8 @@ function installProbe() {
       return { ...result, maskPending: Boolean(maskPending), reader: reader.stats() };
     };
     window.timingProbe = {
-      start(pixels) {
-        trace = { pixels, frames: [previous], inputs: [], gates: [], status: [] };
+      start({ pixels, heldScreenshot }) {
+        trace = { pixels, heldScreenshot, frames: [previous], inputs: [], gates: [], status: [] };
         return previous?.frame ?? 0;
       },
       async finish() {
@@ -432,7 +440,8 @@ try {
   };
   const last = () => page.evaluate(() => window.timingProbe.last());
   const resourceState = () => page.evaluate(() => window.timingProbe.resources());
-  const startTrace = (pixels) => page.evaluate((capture) => window.timingProbe.start(capture), pixels);
+  const startTrace = (pixels, heldScreenshot = false) => page.evaluate((capture) =>
+    window.timingProbe.start(capture), { pixels, heldScreenshot });
   const stopTrace = () => page.evaluate(() => window.timingProbe.finish());
   function assertReads(trace) {
     assert.equal(trace.reader.pending, 0);
@@ -485,18 +494,19 @@ try {
     return match;
   }
   const ink = ([red, green, blue]) => red >= 96 && green >= 96 && blue <= 60;
-  async function corroborate(name, match) {
-    const { png, ...event } = await page.evaluate(() => window.timingProbe.corroborate());
+  async function saveImage(name, { png, ...event }, match) {
     const filename = `${name}-${event.frame}.png`;
     await writeFile(path.join(directory, filename), Buffer.from(png.split(",")[1], "base64"));
     (log.screenshots ??= []).push({ ...event, filename, measuredFrame: match.frame });
-    assert.ok(event.frame > match.frame);
+    assert.ok(event.frame >= match.frame);
     assert.equal(event.commit, match.scene.commit);
     assert.equal(event.display, "o0");
     const [red, green, blue, alpha] = event.pixels[0];
     if (name === "rejected-retained") assert.ok(red - Math.max(green, blue) >= 48 && alpha === 255 && ink(event.pixels[1]));
     else assert.ok(green - Math.max(red, blue) >= 48 && alpha === 255);
   }
+  const corroborate = async (name, match) =>
+    saveImage(name, await page.evaluate(() => window.timingProbe.corroborate()), match);
   await invoke(seed);
   await startTrace(true);
   await nextDraw((await last()).frame + 5);
@@ -528,7 +538,7 @@ try {
     await invoke(scene(red));
     await invoke(seed);
     await invoke(feedback);
-    await startTrace(true);
+    await startTrace(true, keepScreenshot);
     await nextDraw((await last()).frame + 6);
     await invoke(bad, "Rejected timing cue");
     const retained = await last();
@@ -537,7 +547,6 @@ try {
       const time = trace.inputs[0]?.rejection?.at;
       return time && trace.frames.some(({ at }) => at > time);
     });
-    if (keepScreenshot) await corroborate("rejected-retained", retained);
     await invoke(scene(green));
     const corrected = await waitForColor("green");
     const trace = await stopTrace();
@@ -568,7 +577,16 @@ try {
     "The history marker is outside the foreground and absent from the source background and control region");
     assert.equal(corrected.scene.commit, trace.inputs[1].result);
     assert.notEqual(corrected.scene.commit, trace.inputs[1].priorScene);
-    if (keepScreenshot) await corroborate("corrected-green", corrected);
+    if (keepScreenshot) {
+      const screenshot = trace.heldImage;
+      assert.ok(screenshot, "A corroborating canvas PNG must be captured before the rejection");
+      const match = during.find(({ frame }) => frame === screenshot.frame);
+      assert.ok(match);
+      assert.deepEqual(screenshot.pixels, match.pixels);
+      await saveImage("rejected-retained", screenshot, match);
+      delete trace.heldImage;
+      await corroborate("corrected-green", corrected);
+    }
     await invoke(noFeedback);
     const result = { ...log.inFlight, material, failure, recovery };
     delete log.inFlight;
