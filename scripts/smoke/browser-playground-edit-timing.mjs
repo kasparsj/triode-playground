@@ -434,14 +434,15 @@ function installProbe([centerX, markerX, controlX]) {
         return event;
       },
       disposeReader: () => reader.dispose(),
-      firstMatchingScene(color) {
+      firstMatchingScene(color, includeCovered = false) {
         const input = trace.inputs.at(-1);
         if (!input?.result) return undefined;
         for (const event of trace.frames) {
           if (event.at < input.at) continue;
           if (event.readback === "pending") return undefined;
           if (event.readback !== "ready") throw new Error("Missing destination canvas read at frame " + event.frame + ": " + event.readback);
-          if (!event.exposed || event.display !== "o0" || event.scene.commit !== input.result || !event.producers) continue;
+          const exposed = event.exposed || (includeCovered && event.frame === trace.coveredFrame);
+          if (!exposed || event.display !== "o0" || event.scene.commit !== input.result || !event.producers) continue;
           if (event.maskRead === "pending") return undefined;
           if (event.maskRead !== "ready") throw new Error("Missing foreground mask at frame " + event.frame + ": " + event.maskRead);
           const matches = ([r, g, b, a]) => {
@@ -451,7 +452,8 @@ function installProbe([centerX, markerX, controlX]) {
           const blue = ([r, g, b, a]) => a === 255 && r <= 14 && g <= 27 && b <= 143 && b >= 2 * Math.max(r, g);
           if (event.pixels[0][3] === 255 && matches(event.pixels[0]) && matches(event.masks.center)
             && event.pixels[0].every((value, i) => Math.abs(value - event.masks.center[i]) <= 3)
-            && blue(event.masks.behindCenter) && blue(event.masks.side) && blue(event.pixels[2])) return event;
+            && blue(event.masks.behindCenter) && blue(event.masks.side) && blue(event.pixels[2])
+            && event.pixels[2].every((value, i) => Math.abs(value - event.masks.side[i]) <= 3)) return event;
         }
       },
       last: () => previous,
@@ -619,21 +621,26 @@ try {
     assert.ok(Math.abs(withPixels[kind] - clockOnly[kind]) <= budgetMs, `Probe ${kind} exceeded ${budgetMs} ms`);
   }
 
-  async function waitForColor(color) {
-    const handle = await page.waitForFunction((wanted) => window.timingProbe.firstMatchingScene(wanted), color);
+  async function waitForColor(color, includeCovered = false) {
+    const handle = await page.waitForFunction(
+      ({ color, includeCovered }) => window.timingProbe.firstMatchingScene(color, includeCovered),
+      { color, includeCovered });
     const match = await handle.jsonValue();
     await handle.dispose();
     await nextDraw(match.frame);
     return match;
   }
   const ink = ([red, green, blue]) => red >= 96 && green >= 96 && blue <= 60;
+  const opaqueInk = (pixel) => pixel[3] === 255 && ink(pixel);
   const blueControl = ([red, green, blue, alpha]) => alpha === 255 && red <= 14 && green <= 27
     && blue <= 143 && blue >= 2 * Math.max(red, green);
   const opaqueRed = ([red, green, blue, alpha]) => alpha === 255 && red >= 96 && red - Math.max(green, blue) >= 48;
   const retainsMarker = ({ scene, pixels, exposed, display, masks, producers }, commit) => exposed && display === "o0"
     && scene.commit === commit && producers && masks && pixels
-    && opaqueRed(pixels[0]) && opaqueRed(masks.center) && ink(pixels[1]) && masks.marker[3] < 8
-    && blueControl(masks.background) && blueControl(masks.behindCenter) && blueControl(masks.side) && blueControl(pixels[2]);
+    && opaqueRed(pixels[0]) && opaqueRed(masks.center) && opaqueInk(pixels[1]) && masks.marker[3] < 8
+    && pixels[0].every((value, i) => Math.abs(value - masks.center[i]) <= 3)
+    && blueControl(masks.background) && blueControl(masks.behindCenter) && blueControl(masks.side) && blueControl(pixels[2])
+    && pixels[2].every((value, i) => Math.abs(value - masks.side[i]) <= 3);
   function recordImage(name, receipt, match) {
     (log.screenshots ??= []).push({ ...receipt, measuredFrame: match.frame });
     const { draw, pixels } = receipt.after;
@@ -642,8 +649,8 @@ try {
     assert.equal(draw.display, "o0");
     assert.ok(blueControl(pixels[2]), "The visible-page capture must show the blue background control");
     const [red, green, blue, alpha] = receipt.after.pixels[0];
-    if (name === "rejected-retained") assert.ok(red - Math.max(green, blue) >= 48 && alpha === 255 && ink(receipt.after.pixels[1]));
-    else assert.ok(green - Math.max(red, blue) >= 48 && alpha === 255);
+    if (name === "rejected-retained") assert.ok(opaqueRed(pixels[0]) && opaqueInk(pixels[1]));
+    else assert.ok(green >= 96 && green - Math.max(red, blue) >= 48 && alpha === 255);
   }
   const corroborate = async (name, match) => {
     const filename = `${name}-visible.png`;
@@ -668,6 +675,7 @@ try {
     await nextDraw((await last()).frame + 6);
     await invoke(scene(green));
     const changed = await waitForColor("green");
+    if (keepScreenshot) log.inFlight.firstWithoutCover = (await waitForColor("green", true)).frame;
     const successTrace = await stopTrace();
     Object.assign(log.inFlight, { successTrace, changed });
     assertReads(successTrace);
@@ -680,6 +688,7 @@ try {
       const covered = successTrace.frames.find(({ frame }) => frame === successTrace.coveredFrame);
       assert.ok(covered && !covered.exposed && covered.scene.commit === changed.scene.commit
         && covered.frame < changed.frame, "A transient covering must exclude the first green stage draw");
+      assert.equal(log.inFlight.firstWithoutCover, covered.frame, "Exposure alone must exclude the covered draw");
       await corroborate("material-green", changed);
     }
 
@@ -715,7 +724,7 @@ try {
     assert.ok(during.every((event) => retainsMarker(event, retained.scene.commit)),
     "The retained red foreground and yellow history marker must survive each draw through rejection");
     const prior = failure.frames[0];
-    assert.ok(prior.pixels && ink(prior.pixels[1]));
+    assert.ok(prior.pixels && opaqueInk(prior.pixels[1]));
     assert.ok(during.some(({ scene }) => scene.rotation !== during[0].scene.rotation));
     assert.ok(new Set(during.map(({ pixels }) => pixels[1].join(","))).size > 1, "History must change through rejection");
     const masks = during.filter(({ masks }) => masks);
