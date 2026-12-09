@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium, firefox } from "playwright";
+import { installStageEvidence } from "./browser-stage-evidence.mjs";
 
 const browserName = process.argv.includes("--firefox") ? "firefox" : "chromium";
 const browser = await (browserName === "firefox" ? firefox : chromium).launch(
@@ -12,6 +13,7 @@ const page = await browser.newPage({ viewport: { width: 1280, height: 980 }, dev
 const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/";
 const evidence = process.env.TRIODE_REHEARSAL_OUTPUT ?? ".omx/evidence/triode-playground-r3f";
 await mkdir(evidence, { recursive: true });
+await page.addInitScript(installStageEvidence);
 await page.addInitScript(() => {
   const inputs = [];
   window.addEventListener("keydown", (event) => {
@@ -26,64 +28,123 @@ await page.addInitScript(() => {
   window.observeTriodePlayground = (runtime, host, _, { DataUtils }) => {
     const { canvas, synth, o } = runtime;
     const points = [0.12, 0.3, 0.4, 0.5, 0.6, 0.7, 0.88];
-    const sample = document.createElement("canvas");
-    sample.width = points.length;
-    sample.height = 1;
-    const context = sample.getContext("2d", { willReadFrequently: true });
+    const { outputRow, stageRow } = window.stageEvidence;
     const draw = runtime.presentation.draw.bind(runtime.presentation);
-    const published = new Map();
+    const graphIds = new WeakMap();
+    let serial = 0;
+    const graphs = () => o.map((output) => output.passes.map((pass) => {
+      if (!graphIds.has(pass)) graphIds.set(pass, ++serial);
+      return graphIds.get(pass);
+    }));
+    const recent = [];
+    let rows;
+    let still;
+    let overlap;
+    let scoreEnd;
+    let ending;
     let frame = 0;
     let last;
+    const status = document.querySelector("#status");
+    new MutationObserver(() => {
+      const input = inputs.at(-1);
+      if (!input || input.commit !== undefined || input.rejection || !status.textContent.startsWith("Parse:")) return;
+      const range = status.dataset.range.split(":").map(Number);
+      if (range[0] === input.range[0] && range[1] === input.range[1]) {
+        input.rejection = { at: performance.now(), message: status.textContent, range, boundary: "editor parse report" };
+      }
+    }).observe(status, { childList: true, subtree: true, characterData: true });
     runtime.presentation.draw = (...args) => {
       const result = draw(...args);
       const presentedAt = performance.now();
-      context.clearRect(0, 0, sample.width, 1);
-      for (const [index, fraction] of points.entries()) {
-        context.drawImage(canvas, Math.floor(canvas.width * fraction), Math.floor(canvas.height * 0.5),
-          1, 1, index, 0, 1, 1);
-      }
-      const pixels = context.getImageData(0, 0, sample.width, 1).data;
+      const pixels = stageRow(canvas);
       last = {
         frame: ++frame, presentedAt, time: synth.time, points,
-        samples: points.map((_, index) => Array.from(pixels.subarray(4 * index, 4 * index + 4))),
-        size: [canvas.width, canvas.height], display: runtime.output.label,
+        samples: points.map((fraction) => {
+          const offset = Math.floor(canvas.width * fraction) * 4;
+          return pixels.slice(offset, offset + 4);
+        }),
+        size: [canvas.width, canvas.height], display: args[1].label,
         scene: host.inspect(synth.o2),
+        publications: o.map((output) => host.inspect(output).commit),
+        graphs: graphs(),
         targets: o.map(({ history }) => [history.read.texture.uuid, history.write.texture.uuid].sort()),
         renderer: runtime.rendering,
       };
+      recent.push(last);
+      if (scoreEnd && !ending && presentedAt >= scoreEnd) ending = last;
+      if (recent.length > 32) recent.shift();
       const input = inputs.at(-1);
       if (input && input.presentations.length < 45) input.presentations.push(last);
+      if (overlap) overlap.push(last);
+      if (rows && rows.frames.length < rows.limit) {
+        const encode = (rgba) => btoa(String.fromCharCode(...rgba));
+        const capture = { ...last, pixels: encode(pixels), state: "pending" };
+        rows.frames.push(capture);
+        const reads = [0, 1, 2].map((index) => outputRow(runtime.renderer, o[index], DataUtils.fromHalfFloat));
+        rows.pending.push(Promise.all(reads).then((outputs) => {
+          capture.outputs = outputs.map(({ rgba, ...output }) => ({ ...output, rgba: encode(rgba) }));
+          capture.state = "ready";
+        }, (error) => { capture.state = error.message; }));
+      }
+      if (still) {
+        const resolve = still;
+        still = undefined;
+        resolve({ ...last, png: canvas.toDataURL("image/png") });
+      }
       return result;
     };
     window.rehearsalState = () => last;
-    const run = host.run;
-    host.run = (...args) => {
+    const run = host.run.bind(host);
+    host.run = (lease, evaluate, options) => {
       const input = inputs.at(-1);
-      return run(...args).then((result) => {
+      const record = input?.source.startsWith("await window.rehearsalGate;");
+      if (input) input.hostStartedAt = performance.now();
+      const evaluateCue = record ? async (...args) => {
+        try { return await evaluate(...args); }
+        finally {
+          input.bodyCompletedAt = performance.now();
+          input.bodyCompletedAfterFrame = frame;
+        }
+      } : evaluate;
+      return run(lease, evaluateCue, options).then((result) => {
         const id = typeof result === "number" ? result : result.id;
-        if (input) input.commit = id;
-        published.set(id, last);
+        if (input) Object.assign(input, { commit: id, graphs: graphs(), resolvedAt: performance.now() });
         return result;
       }, (error) => {
         if (input) input.rejection = { at: performance.now(), message: error.message };
         throw error;
       });
     };
-    window.rehearsalPublication = (id) => published.get(id);
-    window.rehearsalOutput = async (index) => {
-      const target = o[index].history.read;
-      const y = Math.floor(target.height * 0.5);
-      const pixels = await runtime.renderer.readRenderTargetPixelsAsync(target, 0, y, target.width, 1);
-      return {
-        width: target.width,
-        pixels: Array.from(pixels, DataUtils.fromHalfFloat),
-        scene: host.inspect(o[index]),
-        texture: target.texture.uuid,
-      };
+    window.rehearsalCapture = {
+      recent: () => recent,
+      scheduleEnd: () => {
+        const start = performance.now();
+        scoreEnd = start + 90000;
+        return start;
+      },
+      ending: () => ending,
+      arm: (limit) => { rows = { limit, frames: [], pending: [] }; },
+      finish: async () => {
+        const capture = rows;
+        rows = undefined;
+        await Promise.all(capture.pending);
+        return capture.frames;
+      },
+      still: () => new Promise((resolve) => { still = resolve; }),
+      startOverlap: () => { overlap = []; },
+      finishOverlap: () => {
+        const result = overlap;
+        overlap = undefined;
+        return result;
+      },
+      partial: () => ({
+        rows: rows?.frames, overlap, recent, inputs,
+      }),
     };
   };
 });
 
+const records = [];
 try {
   const loadedAssets = [];
   const reportedErrors = [];
@@ -124,6 +185,7 @@ renderScene(<>
   await editor.press("Control+Shift+Enter");
   await waitStatus("Scene committed", previous);
   const start = performance.now();
+  const browserStart = await page.evaluate(() => window.rehearsalCapture.scheduleEnd());
   const initial = await state();
   if (new URL(url).searchParams.get("backend") === "webgl2") assert.equal(initial.renderer.backend, "webgl2");
   if (process.argv.includes("--require-webgpu")) {
@@ -132,12 +194,20 @@ renderScene(<>
   }
   assert.equal(new Set(initial.targets.flat()).size, 8);
   assert.ok(initial.scene.mesh);
-  const records = [];
   async function at(second) {
     const remaining = start + second * 1000 - performance.now();
     if (remaining > 0) await page.waitForTimeout(remaining);
   }
+  const point = (rgba, x) => rgba.subarray(x * 4, x * 4 + 4);
+  const near = (a, b, delta = 8) => a.every((value, index) => Math.abs(value - b[index]) <= delta);
+  const ready = (event) => event.state === "ready";
+  const drawAfter = (frame, count) => page.waitForFunction(
+    ({ frame, count }) => window.rehearsalState().frame >= frame + count, { frame, count });
+  const sameGraph = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   async function cue(second, label, source, expected = "Scene committed", verify = () => {}) {
+    // Arm before the scheduled cue so both sides of the edit contain stage-bound rows.
+    await at(second - 0.1);
+    await page.evaluate(() => window.rehearsalCapture.arm(100));
     await at(second);
     await editor.fill(source);
     const before = await state();
@@ -157,54 +227,149 @@ renderScene(<>
     assert.equal(input.number, beforeInput + 1);
     assert.equal(input.source, source);
     const commit = Number(message.match(/Scene committed \((\d+)\)/)?.[1]);
-    const after = Number.isFinite(commit)
-      ? await page.evaluate((id) => window.rehearsalPublication(id), commit)
-      : await state();
     if (Number.isFinite(commit)) assert.equal(input.commit, commit);
+    else {
+      assert.equal(input.hostStartedAt, undefined);
+      assert.match(input.rejection.message, /^Parse:/);
+    }
+    await drawAfter((await state()).frame, 16);
+    const raw = await page.evaluate(() => window.rehearsalCapture.finish());
+    const record = { label, input, initiated, status: message, before, frames: raw };
+    records.push(record);
+    assert.ok(raw.every(ready), JSON.stringify(raw.filter((event) => !ready(event)).map(({ frame, state }) => ({ frame, state }))));
+    const frames = raw.map(({ pixels, outputs, ...event }) => ({ ...event, pixels: Buffer.from(pixels, "base64"),
+      outputs: outputs.map(({ rgba, ...output }) => ({ ...output, rgba: Buffer.from(rgba, "base64") })) }));
+    const pre = frames.filter(({ presentedAt }) => presentedAt < input.at);
+    if (!Number.isFinite(commit)) {
+      assert.ok(frames.filter(({ presentedAt }) => presentedAt >= input.at)
+        .every((event) => sameGraph(event.graphs, before.graphs) && event.scene.commit === before.scene.commit
+          && event.display === before.display), "The parser must leave every intervening stage on the installed graph");
+    } else {
+      assert.ok(!sameGraph(input.graphs, before.graphs), "The new Run must install a new graph");
+    }
+    const candidates = frames.filter((event) => Number.isFinite(commit)
+      ? event.presentedAt >= input.at && sameGraph(event.graphs, input.graphs)
+      : event.presentedAt >= input.rejection.at && sameGraph(event.graphs, before.graphs));
+    assert.ok(candidates.length > 2, label);
+    const after = verify(pre, candidates, frames) ?? candidates[0];
+    record.firstSubmittedFrame = Number.isFinite(commit) ? candidates[0].frame : null;
+    record.match = after.frame;
+    assert.ok(after, label);
     assert.ok(after.frame > before.frame);
     assert.ok(after.presentedAt >= input.at);
-    verify(before, after);
-    const outputs = expected === "Parse:" ? {} : await page.evaluate(async () => ({
-      o0: await window.rehearsalOutput(0), o1: await window.rehearsalOutput(1), o2: await window.rehearsalOutput(2),
-    }));
-    const screenshot = `${String(second).padStart(2, "0")}-${browserName}-stage.png`;
-    await page.locator("#playground-canvas").screenshot({ path: path.join(evidence, screenshot) });
-    records.push({
-      label, input, initiated, observed: performance.now() - start, status: message,
-      firstSubmittedFrame: Number.isFinite(commit) ? after.frame : null, before, after, outputs, screenshot,
-    });
+    const { png, ...corroboration } = await page.evaluate(() => window.rehearsalCapture.still());
+    corroboration.screenshot = `${String(second).padStart(2, "0")}-${browserName}-stage-${corroboration.frame}.png`;
+    await writeFile(path.join(evidence, corroboration.screenshot), Buffer.from(png.split(",")[1], "base64"));
+    record.corroboration = corroboration;
+    assert.ok(corroboration.frame > after.frame && corroboration.presentedAt >= after.presentedAt);
+    assert.equal(corroboration.display, after.display);
+    assert.ok(sameGraph(corroboration.graphs, after.graphs));
+    return record;
   }
+
+  const someX = (event, test) => {
+    const width = event.outputs[0].width;
+    for (let x = 1; x < width - 1; x++) if (test(x)) return true;
+    return false;
+  };
+  const output = (event, slot, x) => point(event.outputs[slot].rgba, x);
+  const gray = ([r, g, b]) => Math.max(r, g, b) - Math.min(r, g, b) <= 5;
+  const blue = ([r, g, b]) => b - g >= 8 && g - r >= 8;
+  const nearStage = (event, slot, x) => near(point(event.pixels, x), output(event, slot, x));
+  const requireMatch = (events, predicate, label) => {
+    const match = events.find(predicate);
+    assert.ok(match, label);
+    return match;
+  };
+  const previousFrame = (frames, event) => frames.find(({ frame }) => frame === event.frame - 1);
+  const retainedTrail = (event, frames) => {
+    const prev = previousFrame(frames, event);
+    const earlier = prev && previousFrame(frames, prev);
+    if (!earlier || event.display !== "o0") return false;
+    return someX(event, (x) => {
+      const current = point(event.pixels, x);
+      const plain = output(prev, 1, x);
+      const older = output(prev, 0, x);
+      const occupied = output(earlier, 2, x);
+      const expected = Array.from(plain, (value, i) => value * 0.85 + older[i] * 0.15);
+      return occupied[3] > 230 && output(prev, 2, x)[3] < 8 && output(event, 2, x)[3] < 8
+        && !near(current, plain, 7) && near(current, expected, 7) && nearStage(event, 0, x);
+    });
+  };
 
   await cue(0, "Moving background", "osc(12, 0.1).modulate(noise(3), 0.15).out(o1); render(o1);",
     "Scene committed", (before, after) => {
-      assert.equal(after.display, "o1");
-      assert.notDeepEqual(after.samples, before.samples);
+      const match = requireMatch(after, (event) => event.display === "o1"
+        && someX(event, (x) => gray(output(event, 1, x)) && nearStage(event, 1, x)
+          && !near(point(event.pixels, x), point((before.at(-1) ?? after[0]).pixels, x), 25)), "Moving gray stage");
+      assert.ok(after.some((event) => !sameGraph(event.samples, match.samples)));
+      return match;
     });
   await cue(10, "Audience palette input 7", "osc(7, 0.12).color(0.2, 0.5, 0.95).out(o1);",
-    "Scene committed", (_, after) => {
-      assert.equal(after.display, "o1");
-      assert.ok(after.samples.some(([r, g, b]) => b > g && g > r));
+    "Scene committed", (before, after) => {
+      assert.ok(before.at(-1).samples.every(gray));
+      return requireMatch(after, (event) => event.display === "o1"
+        && event.samples.filter(blue).length >= 2 && someX(event, (x) => blue(output(event, 1, x))
+          && nearStage(event, 1, x)), "Blue/green/red palette separation on multiple stripes");
     });
   await cue(20, "Material edit", starter.replace(material, "src(o1).color(0.8, 1, 0.4)"),
     "Scene committed", (before, after) => {
-      assert.equal(after.display, "o1");
-      assert.equal(after.scene.mesh, before.scene.mesh);
-      assert.equal(after.scene.camera, before.scene.camera);
+      const prior = before.at(-1);
+      assert.ok(someX(prior, (x) => {
+        const pixel = output(prior, 2, x);
+        return pixel[3] > 240 && pixel[0] > 50 && gray(pixel);
+      }));
+      return requireMatch(after, (event) => event.display === "o1"
+        && event.scene.mesh === prior.scene.mesh && event.scene.camera === prior.scene.camera
+        && someX(event, (x) => {
+          const [red, green, blue, alpha] = output(event, 2, x);
+          const producer = output(event, 1, x);
+          return alpha > 240 && green > 30 && green > blue && green > red && producer[2] > producer[1]
+            && nearStage(event, 1, x) && near([red / green, blue / green],
+              [0.8 * producer[0] / producer[1], 0.4 * producer[2] / producer[1]], 0.16);
+        }), "Tinted mesh is present in o2 while o1 stays on stage");
     });
   await cue(30, "Foreground composite with trails",
     "src(o1).layer(src(o2)).blend(src(o0), 0.15).out(o0); render(o0);",
-    "Scene committed", (_, after) => assert.equal(after.display, "o0"));
+    "Scene committed", (_, after, frames) => {
+      requireMatch(after, (event) => {
+        const prev = previousFrame(frames, event);
+        return prev && event.display === "o0" && someX(event, (x) => {
+          const foreground = output(prev, 2, x);
+          const current = point(event.pixels, x);
+          return foreground[3] > 240 && foreground[1] > foreground[2] && foreground[1] > 30
+            && nearStage(event, 0, x) && near(current, foreground, 35)
+            && !near(current, output(prev, 1, x), 12);
+        });
+      }, "Earlier authored tint retained in the downstream composite");
+      return requireMatch(after, (event) => retainedTrail(event, frames), "Fading prior-frame trail in a vacated mesh pixel");
+    });
   await cue(40, "Motion edit", starter.replace("y={0.8}", "y={1.4}"),
     "Scene committed", (before, after) => {
-      assert.equal(after.scene.mesh, before.scene.mesh);
-      assert.ok(after.scene.rotation > before.scene.rotation);
+      const slope = (events) => {
+        const first = events[0];
+        const last = events.at(-1);
+        return (last.scene.rotation - first.scene.rotation) / (last.time - first.time);
+      };
+      assert.ok(before.length >= 2);
+      const prior = before.at(-1);
+      const first = after[0];
+      assert.equal(first.scene.mesh, prior.scene.mesh);
+      assert.equal(first.scene.camera, prior.scene.camera);
+      assert.equal(first.display, "o0");
+      assert.ok(slope(after) > slope(before) + 0.35);
+      assert.ok(Math.abs((first.scene.rotation - prior.scene.rotation) - slope(after) * (first.time - prior.time)) < 0.15);
+      assert.ok(after.some((event) => !event.outputs[2].rgba.equals(first.outputs[2].rgba)));
     });
-  await cue(50, "Broken JSX", "// @cue writes=o2\nrenderScene(<mesh>, o2);", "Parse:", (before, after) => {
-    assert.equal(after.scene.commit, before.scene.commit);
-    assert.equal(after.scene.mesh, before.scene.mesh);
-    assert.ok(after.time > before.time);
+  await cue(50, "Broken JSX", "// @cue writes=o2\nrenderScene(<mesh>, o2);", "Parse:", (before, after, frames) => {
+    const prior = before.at(-1);
+    assert.ok(after.every((event) => event.scene.commit === prior.scene.commit
+      && event.scene.mesh === prior.scene.mesh && event.scene.camera === prior.scene.camera && event.display === prior.display));
+    assert.ok(after.some((event) => event.scene.rotation !== prior.scene.rotation
+      && !event.outputs[2].rgba.equals(prior.outputs[2].rgba)));
+    assert.ok(before.some((event) => retainedTrail(event, frames)));
+    return requireMatch(after, (event) => retainedTrail(event, frames), "The retained composite keeps its trail after the parse rejection");
   });
-  await page.screenshot({ path: path.join(evidence, "rehearsal-" + browserName + "-broken.png") });
   await at(60);
   await page.evaluate(() => {
     const gate = new Promise((resolve) => { window.releaseRehearsal = resolve; });
@@ -219,25 +384,46 @@ renderScene(<>
   await editor.press("Control+Shift+Enter");
   await waitStatus("Preparing cue");
   await cue(65, "Newer overlapping take", starter.replace("y={0.8}", "y={1.8}"),
-    "Scene committed", (before, after) => assert.equal(after.scene.mesh, before.scene.mesh));
+    "Scene committed", (before, after) => {
+      assert.equal(after[0].scene.mesh, before.at(-1).scene.mesh);
+      assert.equal(after[0].scene.camera, before.at(-1).scene.camera);
+      assert.equal(after[0].scene.commit > before.at(-1).scene.commit, true);
+    });
   const newest = await state();
   const releasedAt = await page.evaluate(() => {
+    window.rehearsalCapture.startOverlap();
     window.releaseRehearsal();
     return performance.now();
   });
   await at(75);
   const afterLateCue = await state();
   const resumedAt = await page.evaluate(() => window.rehearsalGateResumedAt);
+  const overlap = await page.evaluate(() => window.rehearsalCapture.finishOverlap());
+  const older = await page.evaluate(() => window.rehearsalInputs.find(({ source }) => source.startsWith("await window.rehearsalGate;")));
   assert.ok(resumedAt >= releasedAt);
+  assert.ok(older.bodyCompletedAt >= resumedAt);
+  assert.match(older.rejection.message, /superseded/i);
+  assert.equal(older.commit, undefined);
+  assert.ok(overlap.length > 2 && overlap[0].frame <= older.bodyCompletedAfterFrame + 1
+    && overlap.at(-1).frame > older.bodyCompletedAfterFrame);
+  assert.ok(overlap.every((event, index) => event.frame === overlap[0].frame + index
+    && event.display === newest.display && event.scene.commit === newest.scene.commit
+    && event.scene.mesh === newest.scene.mesh && event.scene.camera === newest.scene.camera
+    && sameGraph(event.graphs, newest.graphs)));
+  assert.ok(overlap.some((event) => !sameGraph(event.samples, overlap[0].samples)));
+  assert.ok(overlap.every((event, index) => {
+    const previous = overlap[index - 1] ?? newest;
+    const expected = 1.8 * (event.time - previous.time);
+    return Math.abs(event.scene.rotation - previous.scene.rotation - expected) < 0.075;
+  }), "The newer motion must retain phase through the older cue's completion");
   assert.equal(afterLateCue.scene.commit, newest.scene.commit);
   await cue(85, "Prepared ending", "solid(0.03, 0.04, 0.18).out(o1); render(o1);",
-    "Scene committed", (_, after) => {
-      assert.equal(after.display, "o1");
-      assert.ok(after.samples.every(([r, g, b]) => b > g && g > r), JSON.stringify(after.samples));
-    });
-  await page.screenshot({ path: path.join(evidence, "rehearsal-" + browserName + "-ending.png") });
+    "Scene committed", (_, after) => requireMatch(after, (event) => event.display === "o1"
+      && event.samples.every(([r, g, b, a]) => b > g && g > r && b < 60 && a === 255)
+      && event.samples.every((pixel) => near(pixel, event.samples[0], 2)), "Uniform dark-blue ending"));
   await at(90);
-  const ending = await state();
+  await page.waitForFunction(() => window.rehearsalCapture.ending());
+  const ending = await page.evaluate(() => window.rehearsalCapture.ending());
   assert.deepEqual(ending.targets, initial.targets);
   assert.equal(ending.scene.mesh, initial.scene.mesh);
   assert.equal(ending.scene.camera, initial.scene.camera);
@@ -245,9 +431,16 @@ renderScene(<>
   console.log(JSON.stringify({
     browserName, version: browser.version(), bundle, viewport: page.viewportSize(), loadedAssets: await Promise.all(loadedAssets),
     sha256: createHash("sha256").update(js).digest("hex"),
-    elapsedMs: performance.now() - start, initial, ending, records, reportedErrors,
-    inputs: await page.evaluate(() => window.rehearsalInputs), lateCue: { newest, releasedAt, resumedAt, afterLateCue },
+    elapsedMs: ending.presentedAt - browserStart, browserStart, rowEncoding: "base64 RGBA8",
+    initial, ending, records, reportedErrors,
+    inputs: await page.evaluate(() => window.rehearsalInputs),
+    lateCue: { newest, releasedAt, resumedAt, older, overlap, afterLateCue },
   }, null, 2));
+} catch (error) {
+  const partial = await page.evaluate(() => window.rehearsalCapture?.partial())
+    .catch((cause) => ({ error: cause.message }));
+  await writeFile(path.join(evidence, "partial-rehearsal.json"), JSON.stringify({ error: error.message, records, partial }));
+  throw error;
 } finally {
   await browser.close();
 }

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
+import { installStageEvidence } from "./browser-stage-evidence.mjs";
 
 const url = new URL(process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/");
 const directory = process.env.TRIODE_TIMING_OUTPUT ?? ".omx/evidence/edit-timing";
@@ -15,12 +17,21 @@ renderScene(<>
 </>, o2, { clearAlpha: 0 });`;
 const setup = (color) => `osc(8, 0.15).color(0.05, 0.10, 0.55).out(o1);
 ${scene(color)}
-src(o1).layer(src(o2)).blend(src(o0), 0.2).out(o0);
+src(o1).layer(src(o2)).out(o0);
 render(o0);`;
+const marker = "shape(4, 0.14, 0.01).scrollX(0.39)";
+const composite = "src(o1).layer(src(o2))";
+const seed = `${composite}.layer(solid(1, 1, 0).mask(${marker})).out(o0);`;
+const feedback = `${composite}.layer(src(o0).mask(${marker}).mult(solid(1, 1, 1, 0.995))).out(o0);`;
+const noFeedback = `${composite}.out(o0);`;
+const cachedSampler = `renderScene(<mesh>
+  <boxGeometry /><TriodeMaterial mipmappedSource={o1} />
+</mesh>, o2, { clearAlpha: 0, staticScene: true });`;
 const bad = `${scene(green)}
 await window.holdTimingCue();
 throw new Error("Rejected timing cue");`;
-const log = { backend, url: url.href, samplePoints: [[0.5, 0.5], [0.11, 0.5]], blocks: [], lifetime: [] };
+const log = { backend, url: url.href, samplePoints: [[0.5, 0.5], [0.11, 0.5], [0.89, 0.5]], blocks: [], lifetime: [],
+  fixture: { setup: setup(red), seed, feedback, noFeedback, bad, cachedSampler, red: scene(red), green: scene(green) } };
 await mkdir(directory, { recursive: true });
 
 function installProbe() {
@@ -99,24 +110,35 @@ function installProbe() {
 
   window.observeTriodePlayground = (runtime, host, scheduled, { DataUtils }) => {
     const { canvas, renderer, presentation } = runtime;
+    const reader = window.stageEvidence.createCanvasReader(renderer, canvas, 12);
     const history = runtime.o.flatMap(({ history: { read, write } }) => [read, write]);
     const historyIds = new Set(history.map((target) => target.texture.uuid));
+    const observedCaches = new Set();
+    const samplerBlits = new Set();
+    const targetPrototype = Object.getPrototypeOf(history[0]);
+    const resizing = new WeakSet();
+    const setSize = targetPrototype.setSize;
+    targetPrototype.setSize = function (...args) {
+      resizing.add(this);
+      try { return setSize.apply(this, args); }
+      finally { resizing.delete(this); }
+    };
     function watch(target) {
       if (!target || !target.texture || !target.addEventListener) return;
       const id = target.texture.uuid;
       if (allocations.has(id)) return;
-      const kind = historyIds.has(id) ? "history" : "transient";
+      const kind = historyIds.has(id) ? "history" : target.texture.generateMipmaps ? "sampler-target" : "transient";
       allocations.set(id, kind);
-      ledger.push({ id, kind, event: "allocated", at: performance.now() });
+      ledger.push({ id, kind, event: "acquired", mipmapped: target.texture.generateMipmaps, at: performance.now() });
       const release = () => {
+        ledger.push({ id, kind, event: resizing.has(target) ? "backing-resize" : "released", at: performance.now() });
+        if (resizing.has(target)) return;
         target.removeEventListener("dispose", release);
         allocations.delete(id);
-        ledger.push({ id, kind, event: "disposed", at: performance.now() });
       };
       target.addEventListener("dispose", release);
     }
     history.forEach(watch);
-    const targetPrototype = Object.getPrototypeOf(history[0]);
     const clone = targetPrototype.clone;
     targetPrototype.clone = function (...args) {
       const result = clone.apply(this, args);
@@ -130,6 +152,58 @@ function installProbe() {
         return original.call(this, target, ...args);
       };
     }
+    const render = renderer.render.bind(renderer);
+    renderer.render = (object, ...args) => {
+      const target = renderer.getRenderTarget();
+      const material = object.isQuadMesh && target?.texture.generateMipmaps ? object.material : undefined;
+      if (material && !samplerBlits.has(material.uuid)) {
+        const id = material.uuid;
+        samplerBlits.add(id);
+        ledger.push({ id, target: target.texture.uuid, kind: "sampler-blit", event: "acquired", at: performance.now() });
+        const release = () => {
+          samplerBlits.delete(id);
+          material.removeEventListener("dispose", release);
+          ledger.push({ id, kind: "sampler-blit", event: "released", at: performance.now() });
+        };
+        material.addEventListener("dispose", release);
+      }
+      return render(object, ...args);
+    };
+    const lifecycle = [];
+    const backend = renderer.backend;
+    const context = renderer.getContext();
+    const canvasTarget = renderer.getCanvasTarget();
+    let measuringStage = false;
+    let completedSubmissions = 0;
+    const finishRender = backend.finishRender.bind(backend);
+    backend.finishRender = (...args) => {
+      const result = finishRender(...args);
+      if (measuringStage && renderer.getRenderTarget() === null) completedSubmissions++;
+      return result;
+    };
+    const detach = backend.destroyCanvasTarget.bind(backend);
+    backend.destroyCanvasTarget = (target) => {
+      const result = detach(target);
+      if (target === canvasTarget) lifecycle.push({ event: "canvas-target-destroy-returned", at: performance.now() });
+      return result;
+    };
+    const disposeBackend = backend.dispose.bind(backend);
+    backend.dispose = async (...args) => {
+      const result = await disposeBackend(...args);
+      lifecycle.push({ event: "backend-dispose-resolved", at: performance.now() });
+      return result;
+    };
+    for (const [name, utility] of [["textures", backend.textureUtils], ["vertex arrays", backend.vertexArrayUtils]]) {
+      if (!utility?.dispose) continue;
+      const dispose = utility.dispose.bind(utility);
+      utility.dispose = (...args) => {
+        const result = dispose(...args);
+        lifecycle.push({ event: "backend-resource-disposed", name, at: performance.now() });
+        return result;
+      };
+    }
+    backend.device?.lost.then(({ reason }) => lifecycle.push({ event: "device-lost", reason, at: performance.now() }));
+    originalAdd.call(canvas, "webglcontextlost", () => lifecycle.push({ event: "webglcontextlost", at: performance.now() }));
 
     const run = host.run;
     host.run = (...args) => {
@@ -148,64 +222,95 @@ function installProbe() {
     }).observe(document.querySelector("#status"), { childList: true, subtree: true, characterData: true });
 
     const draw = presentation.draw.bind(presentation);
+    let corroborate;
+    function point(pixels, fraction) {
+      const x = Math.floor(pixels.length / 4 * fraction) * 4;
+      return Array.from(pixels.subarray(x, x + 4));
+    }
     presentation.draw = (...args) => {
-      const result = draw(...args);
-      const event = { frame: ++frame, at: performance.now(), display: args[1].label };
-      if (trace?.pixels) {
-        const capture = trace;
-        event.scene = host.inspect(runtime.o[2]);
-        event.size = [canvas.width, canvas.height];
-        const input = capture.inputs.at(-1);
-        const gate = capture.gates.at(-1);
-        const firstAfterRun = input && !input.firstStageSample;
-        const heldSample = gate && !gate.heldStageSample && event.at >= gate.preparedAt + 100;
-        const firstBeforeReject = gate && !gate.lateStageSample && event.at >= gate.scheduledAt - 34;
-        const waitingForChangedPixels = input && !input.matched && event.scene.commit !== input.priorScene;
-        if (firstAfterRun) input.firstStageSample = event.frame;
-        if (heldSample) gate.heldStageSample = event.frame;
-        if (firstBeforeReject) gate.lateStageSample = event.frame;
-        if (firstAfterRun || heldSample || firstBeforeReject || waitingForChangedPixels || frame % 24 === 0 || capture.frames.length === 1) {
-          const output = args[1];
-          const target = output.history.read;
-          const center = Math.floor(target.width * 0.5);
-          const background = Math.floor(target.width * 0.11);
-          const row = Math.floor(target.height * 0.5);
-          event.texture = target.texture.uuid;
-          capture.pending.push(renderer.readRenderTargetPixelsAsync(target, background, row, center - background + 1, 1)
-            .then((pixels) => {
-              const offset = (center - background) * 4;
-              event.pixels = [...pixels.subarray(offset, offset + 4), ...pixels.subarray(0, 4)]
-                .map((channel) => Math.round(Math.max(0, Math.min(1, DataUtils.fromHalfFloat(channel))) * 255));
-            }, (error) => { capture.errors.push({ frame: event.frame, message: error.message }); }));
+      measuringStage = true;
+      const previousSubmissions = completedSubmissions;
+      let result;
+      try { result = draw(...args); }
+      finally { measuringStage = false; }
+      const submissions = completedSubmissions - previousSubmissions;
+      if (!submissions) return result;
+      const event = { frame: ++frame, at: performance.now(), display: args[1].label, submissions };
+      for (const pass of runtime.o[2].passes) {
+        const id = pass.cache?.texture.uuid;
+        if (id && !observedCaches.has(id)) {
+          observedCaches.add(id);
+          ledger.push({ id, kind: "scene-cache", event: "installed", at: event.at });
         }
       }
-      if (trace) trace.frames.push(event);
+      if (trace) {
+        event.scene = host.inspect(runtime.o[2]);
+        event.size = [canvas.width, canvas.height];
+        trace.frames.push(event);
+        if (trace.pixels) {
+          reader.capture(event, (pixels) => { event.pixels = [0.5, 0.11, 0.89].map((x) => point(pixels, x)); });
+          if (frame % 6 === 0 && !trace.maskPending) {
+            const captured = trace;
+            const sample = (index, fraction) => {
+              const target = runtime.o[index].history.read;
+              return renderer.readRenderTargetPixelsAsync(target, Math.floor(target.width * fraction),
+                Math.floor(target.height / 2), 1, 1).then((values) =>
+                Array.from(values.subarray(0, 4), (value) => Math.round(DataUtils.fromHalfFloat(value) * 255)));
+            };
+            event.maskRead = "pending";
+            captured.maskPending = Promise.all([sample(2, 0.5), sample(2, 0.11), sample(1, 0.11), sample(1, 0.89)])
+              .then(([center, marker, background, side]) => {
+                event.masks = { center, marker, background, side };
+                event.maskRead = "ready";
+              }, (error) => { event.maskRead = error.message; })
+              .finally(() => { captured.maskPending = undefined; });
+          }
+        }
+      }
+      if (corroborate) {
+        const resolve = corroborate;
+        corroborate = undefined;
+        const row = new Uint8Array(window.stageEvidence.stageRow(canvas));
+        resolve({ frame: event.frame, at: event.at, display: event.display,
+          commit: host.inspect(runtime.o[2]).commit,
+          pixels: [0.5, 0.11, 0.89].map((x) => point(row, x)), png: canvas.toDataURL("image/png") });
+      }
       previous = event;
       return result;
     };
+    const snapshot = (capture = trace) => {
+      if (!capture) return undefined;
+      const { maskPending, ...result } = capture;
+      return { ...result, maskPending: Boolean(maskPending), reader: reader.stats() };
+    };
     window.timingProbe = {
       start(pixels) {
-        trace = { pixels, frames: [previous], inputs: [], gates: [], status: [], pending: [], errors: [] };
+        trace = { pixels, frames: [previous], inputs: [], gates: [], status: [] };
         return previous?.frame ?? 0;
       },
       async finish() {
-        const { pending, ...result } = trace;
+        const finished = trace;
         trace = undefined;
-        await Promise.all(pending);
-        return result;
+        await reader.drain();
+        if (finished.maskPending) await Promise.race([finished.maskPending,
+          new Promise((resolve) => setTimeout(resolve, 2000))]);
+        return snapshot(finished);
       },
+      snapshot,
+      corroborate: () => new Promise((resolve) => { corroborate = resolve; }),
+      disposeReader: () => reader.dispose(),
       firstMatchingScene(color) {
         const input = trace.inputs.at(-1);
         if (!input?.result) return undefined;
-        const match = trace.frames.find(({ frame, pixels, display, scene }) => {
-          if (!pixels || frame < input.event || display !== "o0" || scene.commit !== input.result) return false;
-          const [red, green, blue, alpha, behindRed, behindGreen, behindBlue] = pixels;
+        for (const event of trace.frames) {
+          if (event.at < input.at) continue;
+          if (event.readback === "pending") return undefined;
+          if (event.readback !== "ready") throw new Error("Missing destination canvas read at frame " + event.frame + ": " + event.readback);
+          if (event.display !== "o0" || event.scene.commit !== input.result) continue;
+          const [red, green, blue, alpha] = event.pixels[0];
           const [matching, other] = color === "green" ? [green, red] : [red, green];
-          return matching >= 96 && matching - Math.max(other, blue) >= 48 && alpha === 255
-            && behindBlue >= behindRed && behindBlue >= behindGreen;
-        });
-        if (match) input.matched = true;
-        return match;
+          if (matching >= 96 && matching - Math.max(other, blue) >= 48 && alpha === 255) return event;
+        }
       },
       last: () => previous,
       resources: () => ({
@@ -216,6 +321,10 @@ function installProbe() {
         pendingCallbacks: [...callbacks], bindings: listeners.map(({ type }) => type),
         disposed: Boolean(runtime._disposed), backend: runtime.rendering,
         liveStageCanvases: document.querySelectorAll("#stage-frame canvas").length,
+        lifecycle, canvasMounted: canvas.isConnected, webglContextLost: context.isContextLost?.(),
+        backendStillReferencesContext: backend.isWebGLBackend ? backend.gl === context : undefined,
+        samplerBlits: [...samplerBlits],
+        completedSubmissions, canvasTargetInBackend: backend.has(canvasTarget),
       }),
       ledger: () => ledger,
     };
@@ -251,22 +360,28 @@ function measurement(trace, from, until) {
 }
 
 const browser = await chromium.launch({ channel: "chrome" });
+const loadedAssets = [];
+let page;
 log.browser = browser.version();
 try {
   log.viewport = { width: 1280, height: 980, dpr: 1 };
   let context;
-  let page;
   let editor;
   let status;
-  let stage;
   async function openFreshPage() {
     context = await browser.newContext({ viewport: { width: log.viewport.width, height: log.viewport.height },
       deviceScaleFactor: log.viewport.dpr });
+    await context.addInitScript(installStageEvidence);
     await context.addInitScript(installProbe);
     page = await context.newPage();
+    page.on("response", (response) => {
+      if (!["document", "script", "stylesheet"].includes(response.request().resourceType())) return;
+      loadedAssets.push(response.body().then((body) => ({
+        url: response.url(), status: response.status(), sha256: createHash("sha256").update(body).digest("hex"),
+      }), (error) => ({ url: response.url(), error: error.message })));
+    });
     editor = page.getByLabel("Scene cue");
     status = page.locator("#status");
-    stage = page.locator("#playground-canvas");
     await page.goto(url.href);
     await page.bringToFront();
     await status.filter({ hasText: /^Scene committed/ }).waitFor();
@@ -283,11 +398,15 @@ try {
   const last = () => page.evaluate(() => window.timingProbe.last());
   const resourceState = () => page.evaluate(() => window.timingProbe.resources());
   const startTrace = (pixels) => page.evaluate((capture) => window.timingProbe.start(capture), pixels);
-  const stopTrace = async () => {
-    const trace = await page.evaluate(() => window.timingProbe.finish());
-    assert.deepEqual(trace.errors, []);
-    return trace;
-  };
+  const stopTrace = () => page.evaluate(() => window.timingProbe.finish());
+  function assertReads(trace) {
+    assert.equal(trace.reader.pending, 0);
+    assert.equal(trace.maskPending, false);
+    if (!trace.pixels) return;
+    const missing = trace.frames.slice(1).filter((frame) => frame.readback !== "ready"
+      || (frame.maskRead && frame.maskRead !== "ready"));
+    assert.deepEqual(missing, [], "No stage read may be skipped or left pending");
+  }
   const nextDraw = (frame) => page.waitForFunction((number) => window.timingProbe.last().frame > number, frame);
 
   await openFreshPage();
@@ -302,16 +421,21 @@ try {
   const idle = async (pixels) => {
     await startTrace(pixels);
     await page.waitForTimeout(2000);
-    return intervals((await stopTrace()).frames);
+    const trace = await stopTrace();
+    log.activeCalibration = trace;
+    assertReads(trace);
+    delete log.activeCalibration;
+    return { intervals: intervals(trace.frames), reads: trace.frames.length - 1, reader: trace.reader };
   };
   const control = [];
   const sampled = [];
+  log.overhead = { control, sampled };
   for (let pair = 0; pair < 5; pair++) {
     control.push(await idle(false));
     sampled.push(await idle(true));
   }
-  const clockOnly = stats(control.flat());
-  const withPixels = stats(sampled.flat());
+  const clockOnly = stats(control.flatMap(({ intervals }) => intervals));
+  const withPixels = stats(sampled.flatMap(({ intervals }) => intervals));
   const budgetMs = Math.max(2, 0.1 * clockOnly.median);
   log.overhead = { control, sampled, clockOnly, withPixels, budgetMs };
   for (const kind of ["median", "p95"]) {
@@ -325,56 +449,92 @@ try {
     await nextDraw(match.frame);
     return match;
   }
+  const ink = ([red, green, blue]) => red >= 96 && green >= 96 && blue <= 60;
+  async function corroborate(name, match) {
+    const { png, ...event } = await page.evaluate(() => window.timingProbe.corroborate());
+    const filename = `${name}-${event.frame}.png`;
+    await writeFile(path.join(directory, filename), Buffer.from(png.split(",")[1], "base64"));
+    (log.screenshots ??= []).push({ ...event, filename, measuredFrame: match.frame });
+    assert.ok(event.frame > match.frame);
+    assert.equal(event.commit, match.scene.commit);
+    assert.equal(event.display, "o0");
+    const [red, green, blue, alpha] = event.pixels[0];
+    if (name === "rejected-retained") assert.ok(red - Math.max(green, blue) >= 48 && alpha === 255 && ink(event.pixels[1]));
+    else assert.ok(green - Math.max(red, blue) >= 48 && alpha === 255);
+  }
+  await invoke(seed);
+  await startTrace(true);
+  await nextDraw((await last()).frame + 5);
+  const controlStart = (await last()).frame;
+  await invoke(noFeedback);
+  await nextDraw((await last()).frame + 8);
+  log.noFeedback = await stopTrace();
+  assertReads(log.noFeedback);
+  assert.ok(log.noFeedback.frames.some(({ frame, pixels }) => frame <= controlStart && pixels && ink(pixels[1])));
+  assert.ok(log.noFeedback.frames.slice(-5).every(({ pixels }) => !ink(pixels[1])));
+
   async function sequence(keepScreenshot) {
-    await startTrace(true);
+    log.inFlight = {};
     await invoke(scene(red));
-    await waitForColor("red");
-    await stopTrace();
     await startTrace(true);
-    await nextDraw((await last()).frame);
+    await nextDraw((await last()).frame + 6);
     await invoke(scene(green));
     const changed = await waitForColor("green");
-    if (keepScreenshot) await stage.screenshot({ path: path.join(directory, "material-green.png") });
     const successTrace = await stopTrace();
+    Object.assign(log.inFlight, { successTrace, changed });
+    assertReads(successTrace);
     const material = measurement(successTrace, successTrace.inputs[0].at, changed.at);
-    assert.ok(changed.frame >= successTrace.inputs[0].event);
     assert.equal(changed.scene.commit, successTrace.inputs[0].result);
-    assert.ok(successTrace.frames.some(({ at, pixels }) => at < changed.at && pixels && pixels[0] - pixels[1] >= 48),
-      "The old red scene must be observable before the green scene");
+    assert.notEqual(changed.scene.commit, successTrace.inputs[0].priorScene);
+    assert.ok(successTrace.frames.some(({ at, pixels }) => at < successTrace.inputs[0].at && pixels
+      && pixels[0][0] - pixels[0][1] >= 48), "Red must be visible before the measured input");
+    if (keepScreenshot) await corroborate("material-green", changed);
 
-    await startTrace(true);
     await invoke(scene(red));
-    await waitForColor("red");
-    await stopTrace();
+    await invoke(seed);
+    await invoke(feedback);
     await startTrace(true);
-    await nextDraw((await last()).frame);
+    await nextDraw((await last()).frame + 6);
     await invoke(bad, "Rejected timing cue");
     const retained = await last();
-    await nextDraw(retained.frame);
-    const rejectedAt = await page.evaluate(() => performance.now());
-    if (keepScreenshot) await stage.screenshot({ path: path.join(directory, "rejected-retained.png") });
+    await page.waitForFunction(() => {
+      const trace = window.timingProbe.snapshot();
+      const time = trace.inputs[0]?.rejection?.at;
+      return time && trace.frames.some(({ at }) => at > time);
+    });
+    if (keepScreenshot) await corroborate("rejected-retained", retained);
     await invoke(scene(green));
     const corrected = await waitForColor("green");
-    if (keepScreenshot) await stage.screenshot({ path: path.join(directory, "corrected-green.png") });
     const trace = await stopTrace();
-    const rejected = trace.status.find(({ text }) => text.includes("Rejected timing cue"));
-    assert.ok(rejected && rejected.at <= rejectedAt);
+    Object.assign(log.inFlight, { trace, corrected });
+    assertReads(trace);
     assert.equal(trace.inputs.length, 2);
     assert.equal(trace.gates.length, 1);
     assert.ok(trace.gates[0].releasedAt >= trace.gates[0].scheduledAt);
-    const failure = measurement(trace, trace.inputs[0].at, rejected.at);
+    const rejection = trace.inputs[0].rejection;
+    const notification = trace.status.find(({ text }) => text.includes("Rejected timing cue"));
+    assert.match(rejection.message, /Rejected timing cue/);
+    assert.ok(notification.at >= rejection.at);
+    const failure = measurement(trace, trace.inputs[0].at, rejection.at);
     const recovery = measurement(trace, trace.inputs[1].at, corrected.at);
     const during = failure.frames.filter(({ at }) => at >= failure.from && at <= failure.until);
-    log.inFlight = { material, failure, recovery, successTrace, trace, changed, corrected };
-    assert.ok(during.every(({ scene }) => scene.commit === retained.scene.commit));
-    const observed = during.filter(({ pixels }) => pixels);
-    assert.ok(observed.length >= 2 && observed.every(({ pixels }) =>
-      pixels[0] >= 96 && pixels[0] - Math.max(pixels[1], pixels[2]) >= 48),
-    JSON.stringify(observed.map(({ frame, pixels }) => ({ frame, pixels }))));
+    assert.ok(during.length >= 2);
+    assert.ok(during.every(({ scene, pixels }) => scene.commit === retained.scene.commit
+      && pixels[0][0] - Math.max(pixels[0][1], pixels[0][2]) >= 48 && ink(pixels[1])),
+    "The retained red foreground and yellow history marker must survive each draw through rejection");
+    const prior = failure.frames[0];
+    assert.ok(prior.pixels && ink(prior.pixels[1]));
     assert.ok(during.some(({ scene }) => scene.rotation !== during[0].scene.rotation));
-    assert.ok(new Set(observed.map(({ pixels }) => pixels.slice(4).join(","))).size > 1, "The retained stage must keep moving");
+    assert.ok(new Set(during.map(({ pixels }) => pixels[1].join(","))).size > 1, "History must change through rejection");
+    const masks = during.filter(({ masks }) => masks);
+    assert.ok(masks.length >= 2 && masks.every(({ masks, pixels }) => masks.center[3] > 240 && masks.marker[3] < 8
+      && !ink(masks.background) && !ink(pixels[2]) && Math.abs(masks.side[2] - pixels[2][2]) <= 4),
+    "The history marker is outside the foreground and absent from the source background and control region");
     assert.equal(corrected.scene.commit, trace.inputs[1].result);
-    const result = log.inFlight;
+    assert.notEqual(corrected.scene.commit, trace.inputs[1].priorScene);
+    if (keepScreenshot) await corroborate("corrected-green", corrected);
+    await invoke(noFeedback);
+    const result = { ...log.inFlight, material, failure, recovery };
     delete log.inFlight;
     return result;
   }
@@ -383,9 +543,10 @@ try {
     const block = { warmups: [], samples: [] };
     log.blocks.push(block);
     for (let index = 0; index < 3; index++) block.warmups.push(await sequence(false));
-    block.idleIntervals = await idle(true);
-    for (let index = 0; index < 20; index++) block.samples.push(await sequence(blockIndex === 0 && index === 0));
+    block.idleIntervals = (await idle(true)).intervals;
+    for (let index = 0; index < 20; index++) block.samples.push(await sequence(false));
   }
+  log.corroboration = await sequence(true);
   const idleInterval = median(log.blocks.flatMap((block) => block.idleIntervals));
   log.thresholds = {};
   for (const scenario of ["material", "failure", "recovery"]) {
@@ -420,6 +581,21 @@ try {
       assert.ok(sample.rendererMemory[key] <= warmed.rendererMemory[key], `${key} exceeded the warm count`);
     }
   }
+  await invoke(cachedSampler);
+  log.cachedSampler = await settled();
+  await invoke(scene(green));
+  log.retiredSampler = await settled();
+  const samplerLedger = await page.evaluate(() => window.timingProbe.ledger());
+  log.samplerLedger = samplerLedger;
+  for (const kind of ["scene-cache", "sampler-target", "sampler-blit"]) {
+    const ids = samplerLedger.filter((entry) => entry.kind === kind && entry.event !== "released"
+      && entry.event !== "backing-resize").map(({ id }) => id);
+    assert.ok(ids.length, kind);
+    assert.ok(ids.every((id) => samplerLedger.some((entry) => entry.id === id && entry.event === "released")), kind);
+  }
+  assert.equal(log.retiredSampler.ownership.transients.length, 0);
+  assert.equal(log.retiredSampler.samplerBlits.length, 0);
+  await page.evaluate(() => window.timingProbe.disposeReader());
   await page.getByRole("button", { name: "Shutdown" }).click();
   await status.filter({ hasText: /^Shut down$/ }).waitFor();
   log.shutdown = await resourceState();
@@ -428,11 +604,17 @@ try {
   log.quiet = quiet;
   log.ledger = await page.evaluate(() => window.timingProbe.ledger());
   assert.equal(quiet.frame, log.shutdown.frame);
+  assert.equal(quiet.completedSubmissions, log.shutdown.completedSubmissions);
   assert.equal(quiet.disposed, true);
   assert.equal(quiet.runningFrame, false);
   assert.equal(quiet.pendingCallbacks.length, 0);
   assert.equal(quiet.ownership.histories.length + quiet.ownership.transients.length, 0);
+  assert.equal(quiet.samplerBlits.length, 0);
   assert.deepEqual(quiet.bindings, []);
+  assert.ok(quiet.lifecycle.some(({ event }) => event === "backend-dispose-resolved"));
+  assert.ok(quiet.lifecycle.some(({ event }) => event === "canvas-target-destroy-returned"));
+  assert.ok(quiet.lifecycle.some(({ event, name }) => event === "backend-resource-disposed" && name === "textures"));
+  assert.equal(quiet.canvasMounted, true);
   await context.close();
   await openFreshPage();
   await invoke(setup(red));
@@ -441,10 +623,20 @@ try {
   assert.equal(log.remount.ownership.histories.length, 8);
   assert.equal(log.remount.ownership.transients.length, 0);
   assert.equal(log.remount.ownership.histories.some((id) => warmed.ownership.histories.includes(id)), false);
+  assert.deepEqual(log.remount.rendererMemory, warmed.rendererMemory);
+  if (backend === "webgpu") {
+    assert.ok(quiet.lifecycle.some(({ event, reason }) => event === "device-lost" && reason === "destroyed"));
+  } else {
+    assert.ok(quiet.webglContextLost || !quiet.backendStillReferencesContext,
+      "The pinned renderer still holds a live WebGL 2 context after Shutdown, before the browser closes");
+  }
 } catch (error) {
   log.failure = { message: error.message, stack: error.stack };
+  log.partial = await page?.evaluate(() => ({ active: window.timingProbe?.snapshot(), last: window.timingProbe?.last(),
+    resources: window.timingProbe?.resources() })).catch((cause) => ({ error: cause.message }));
   throw error;
 } finally {
+  log.loadedAssets = await Promise.all(loadedAssets);
   await writeFile(path.join(directory, "edit-timing.json"), JSON.stringify(log, null, 2) + "\n");
   await browser.close();
 }
