@@ -70,6 +70,19 @@ function observeParameters() {
       );
       return Array.from(pixels.subarray(0, 4), DataUtils.fromHalfFloat);
     };
+    let captureCenter;
+    const present = runtime.presentation.draw.bind(runtime.presentation);
+    runtime.presentation.draw = (...args) => {
+      const result = present(...args);
+      if (captureCenter) {
+        const { canvas } = runtime;
+        const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        context.drawImage(canvas, Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1, 0, 0, 1, 1);
+        captureCenter(Array.from(context.getImageData(0, 0, 1, 1).data));
+        captureCenter = undefined;
+      }
+      return result;
+    };
     window.parameterProbe = {
       inspect: () => ({
         attempts,
@@ -81,6 +94,7 @@ function observeParameters() {
         rendering: runtime.rendering,
       }),
       sample,
+      nextCenter: () => new Promise((resolve) => { captureCenter = resolve; }),
       holdNext: (fail) => {
         next = {
           fail,
@@ -347,6 +361,31 @@ async function checkBridge() {
   console.log(
     "Scene Texture Bridge applied its pending geometry edits only in their respective cues.",
   );
+}
+
+async function checkBridgeSourceEdit() {
+  const rendering = await open("scene-texture-bridge-jsx");
+  const before = await read();
+  const beforePixel = await page.evaluate(() => window.parameterProbe.nextCenter());
+  const source = await editor.inputValue();
+  const edited = source.replace("cnoise(100).saturate(params.sat)", "solid(1,0,0)");
+  assert.notEqual(edited, source);
+  await editor.fill(edited);
+  await runBlock("<PointField");
+  await status("Scene committed (2)");
+  await waitForFrames();
+  const after = await read();
+  const afterPixel = await page.evaluate(() => window.parameterProbe.nextCenter());
+  assert.notDeepEqual(afterPixel, beforePixel);
+  const [red, green, blue, alpha] = afterPixel;
+  assert.ok(red > 32 && red - Math.max(green, blue) > 24 && alpha === 255, JSON.stringify(afterPixel));
+  assert.equal(after.view, "o2");
+  assert.equal(before.view, after.view);
+  assert.equal(after.attempts.length, before.attempts.length + 1);
+  assert.notEqual(after.outputs[1].commit, before.outputs[1].commit);
+  for (const index of [0, 2, 3]) assert.deepEqual(after.outputs[index], before.outputs[index]);
+  console.log(JSON.stringify({ score: "Scene Texture Bridge source-only edit", rendering,
+    source, edited, gesture: "Alt+Enter on <PointField", before, after, beforePixel, afterPixel }));
 }
 
 async function checkStructuralTorus() {
@@ -736,14 +775,11 @@ async function checkMandelbrot() {
 }
 
 try {
-  await checkMandelbrot();
-  await checkDraft();
-  await checkStagedReaders();
-  await checkBridge();
-  await checkStructuralTorus();
-  await checkPrecision();
-  await checkGroupSpin();
-  await checkRepeatPlane();
+  const baselineChecks = [checkDraft, checkStagedReaders, checkBridge, checkBridgeSourceEdit, checkStructuralTorus];
+  const checks = process.argv.includes("--live-coding-baseline")
+    ? baselineChecks
+    : [checkMandelbrot, ...baselineChecks, checkPrecision, checkGroupSpin, checkRepeatPlane];
+  for (const check of checks) await check();
   assert.deepEqual(errors, []);
   console.log(
     `Playground parameter smoke passed (${browser.browserType().name()} ${browser.version()})`,
