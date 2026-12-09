@@ -1079,10 +1079,15 @@ cueBlue().out(o1);`, "Scene committed");
       });
       await startup.goto(url);
       await startup.waitForFunction(() => Boolean(window.releaseStartupAdapter));
-      await startup.getByRole("button", { name: "Shutdown" }).click();
-      await startup.waitForFunction(() => document.querySelector("output").textContent === "Shut down");
+      const shutdown = startup.getByRole("button", { name: "Shutdown" });
+      await shutdown.click();
+      assert.equal(await shutdown.isDisabled(), true);
+      const shutdownStatus = startup.locator("#status");
+      assert.notEqual(await shutdownStatus.textContent(), "Shut down");
+      assert.equal(await startup.evaluate(() => window.startupObserved), false);
       await startup.evaluate(() => window.releaseStartupAdapter());
       await startup.waitForFunction(() => window.startupDeviceLost === "destroyed");
+      await shutdownStatus.filter({ hasText: /^Shut down$/ }).waitFor();
       startupShutdown = await startup.evaluate(() => ({
         hostStarted: window.startupObserved,
         deviceLost: window.startupDeviceLost,
