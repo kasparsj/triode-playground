@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
-import { installStageEvidence } from "./browser-stage-evidence.mjs";
+import { installStageEvidence, visibleStageScreenshot } from "./browser-stage-evidence.mjs";
 
 const url = new URL(process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/");
 const directory = process.env.TRIODE_TIMING_OUTPUT ?? ".omx/evidence/edit-timing";
@@ -110,7 +110,8 @@ function installProbe() {
 
   window.observeTriodePlayground = (runtime, host, scheduled, { DataUtils }) => {
     const { canvas, renderer, presentation } = runtime;
-    const reader = window.stageEvidence.createCanvasReader(renderer, canvas, 12);
+    const { stageRow, outputRow, outputY, createCanvasReader } = window.stageEvidence;
+    const reader = createCanvasReader(renderer, canvas, 12);
     const history = runtime.o.flatMap(({ history: { read, write } }) => [read, write]);
     const historyIds = new Set(history.map((target) => target.texture.uuid));
     const textureOwners = new WeakMap();
@@ -179,6 +180,15 @@ function installProbe() {
     let measuringStage = false;
     let completedSubmissions = 0;
     let offscreenSubmissions = 0;
+    const otherSubmissions = { clear: 0, copyTextureToTexture: 0, copyFramebufferToTexture: 0 };
+    for (const method of Object.keys(otherSubmissions)) {
+      const original = backend[method].bind(backend);
+      backend[method] = (...args) => {
+        const result = original(...args);
+        otherSubmissions[method]++;
+        return result;
+      };
+    }
     const finishRender = backend.finishRender.bind(backend);
     backend.finishRender = (...args) => {
       const result = finishRender(...args);
@@ -251,16 +261,10 @@ function installProbe() {
     }).observe(document.querySelector("#status"), { childList: true, subtree: true, characterData: true });
 
     const draw = presentation.draw.bind(presentation);
-    let corroborate;
+    let verticalCapture;
     function point(pixels, fraction) {
       const x = Math.floor(pixels.length / 4 * fraction) * 4;
       return Array.from(pixels.subarray(x, x + 4));
-    }
-    function screenshot(event) {
-      const row = new Uint8Array(window.stageEvidence.stageRow(canvas));
-      return { frame: event.frame, at: event.at, display: event.display,
-        commit: host.inspect(runtime.o[2]).commit,
-        pixels: [0.5, 0.11, 0.89].map((x) => point(row, x)), png: canvas.toDataURL("image/png") };
     }
     presentation.draw = (...args) => {
       measuringStage = true;
@@ -271,6 +275,7 @@ function installProbe() {
       const submissions = completedSubmissions - previousSubmissions;
       if (!submissions) return result;
       const event = { frame: ++frame, at: performance.now(), display: args[1].label, submissions };
+      previous = event;
       for (const pass of runtime.o[2].passes) {
         const id = pass.cache?.texture.uuid;
         if (id && !observedCaches.has(id)) {
@@ -278,68 +283,88 @@ function installProbe() {
           ledger.push({ id, kind: "scene-cache", event: "installed", at: event.at });
         }
       }
+      if (verticalCapture) {
+        const { resolve, reject } = verticalCapture;
+        verticalCapture = undefined;
+        Promise.all([0.25, 0.75].map(async (fraction) => {
+          const stage = point(new Uint8Array(stageRow(canvas, fraction)), 0.5);
+          const { rgba, y } = await outputRow(renderer, args[1], DataUtils.fromHalfFloat, fraction);
+          return { fraction, stage, source: point(new Uint8Array(rgba), 0.5), y };
+        })).then((rows) => resolve({ ...event, rows }), reject);
+      }
       if (trace) {
         event.scene = host.inspect(runtime.o[2]);
         event.size = [canvas.width, canvas.height];
+        event.exposed = document.querySelector("#stage-fallback").hidden && !canvas.hidden
+          && document.visibilityState === "visible";
         trace.frames.push(event);
         if (trace.pixels) {
           reader.capture(event, (pixels) => { event.pixels = [0.5, 0.11, 0.89].map((x) => point(pixels, x)); });
-          if (frame % 3 === 0 && !trace.maskPending) {
+          event.maskPendingBefore = trace.maskQueue.size;
+          if (trace.maskQueue.size < 12) {
             const captured = trace;
             const sample = (index, fractions) => {
               const target = runtime.o[index].history.read;
               const points = fractions.map((fraction) => Math.floor(target.width * fraction));
               const first = Math.min(...points);
               const width = Math.max(...points) - first + 1;
-              return renderer.readRenderTargetPixelsAsync(target, first, Math.floor(target.height / 2), width, 1)
+              return renderer.readRenderTargetPixelsAsync(target, first, outputY(renderer, target.height, 0.5), width, 1)
                 .then((values) => points.map((point) => {
                   const offset = (point - first) * 4;
                   return Array.from(values.subarray(offset, offset + 4), (value) => Math.round(DataUtils.fromHalfFloat(value) * 255));
                 }));
             };
             event.maskRead = "pending";
-            captured.maskPending = Promise.all([sample(2, [0.5, 0.11]), sample(1, [0.11, 0.89])])
-              .then(([[center, marker], [background, side]]) => {
-                event.masks = { center, marker, background, side };
+            const pending = Promise.all([sample(2, [0.5, 0.11]), sample(1, [0.11, 0.5, 0.89])])
+              .then(([[center, marker], [background, behindCenter, side]]) => {
+                event.masks = { center, marker, background, behindCenter, side };
                 event.maskRead = "ready";
               }, (error) => { event.maskRead = error.message; })
-              .finally(() => { captured.maskPending = undefined; });
-          }
+              .finally(() => { captured.maskQueue.delete(pending); });
+            captured.maskQueue.add(pending);
+          } else event.maskRead = "capacity";
         }
       }
       const gate = trace?.gates.at(-1);
-      if (trace?.heldScreenshot && !trace.heldImage && gate
-        && event.at >= gate.preparedAt + 100 && event.at < gate.scheduledAt) {
-        trace.heldImage = screenshot(event);
+      if (trace?.heldScreenshot && !trace.heldCapture && gate
+        && event.at >= gate.preparedAt + 45 && event.at < gate.scheduledAt) {
+        const captured = trace;
+        captured.heldCapture = window.captureHeldCompositor({ frame: event.frame, commit: event.scene.commit })
+          .then((capture) => { captured.heldImage = capture; }, (error) => { captured.heldError = error.message; });
       }
-      if (corroborate) {
-        const resolve = corroborate;
-        corroborate = undefined;
-        resolve(screenshot(event));
-      }
-      previous = event;
       return result;
     };
     const snapshot = (capture = trace) => {
       if (!capture) return undefined;
-      const { maskPending, ...result } = capture;
-      return { ...result, maskPending: Boolean(maskPending), reader: reader.stats() };
+      const { maskQueue, heldCapture, ...result } = capture;
+      return { ...result, maskPending: maskQueue.size !== 0, reader: reader.stats() };
     };
+    window.stageEvidence.lastFrame = () => ({
+      frame, at: previous?.at, display: previous?.display, commit: host.inspect(runtime.o[2]).commit,
+    });
     window.timingProbe = {
       start({ pixels, heldScreenshot }) {
-        trace = { pixels, heldScreenshot, frames: [previous], inputs: [], gates: [], status: [] };
+        trace = { pixels, heldScreenshot, frames: [previous], inputs: [], gates: [], status: [], maskQueue: new Set() };
         return previous?.frame ?? 0;
       },
       async finish() {
         const finished = trace;
         trace = undefined;
         await reader.drain();
-        if (finished.maskPending) await Promise.race([finished.maskPending,
-          new Promise((resolve) => setTimeout(resolve, 2000))]);
+        if (finished.maskQueue.size || finished.heldCapture) await Promise.race([
+          Promise.all([...finished.maskQueue, finished.heldCapture]), new Promise((resolve) => setTimeout(resolve, 2000)),
+        ]);
         return snapshot(finished);
       },
       snapshot,
-      corroborate: () => new Promise((resolve) => { corroborate = resolve; }),
+      verticalControl: () => new Promise((resolve, reject) => { verticalCapture = { resolve, reject }; }),
+      firstAfterRejection() {
+        const rejectedAt = trace.inputs[0]?.rejection?.at;
+        if (rejectedAt === undefined) return undefined;
+        const event = trace.frames.find(({ at }) => at > rejectedAt);
+        if (event?.readback === "pending") return undefined;
+        return event;
+      },
       disposeReader: () => reader.dispose(),
       firstMatchingScene(color) {
         const input = trace.inputs.at(-1);
@@ -348,15 +373,20 @@ function installProbe() {
           if (event.at < input.at) continue;
           if (event.readback === "pending") return undefined;
           if (event.readback !== "ready") throw new Error("Missing destination canvas read at frame " + event.frame + ": " + event.readback);
-          if (event.display !== "o0" || event.scene.commit !== input.result) continue;
-          const [red, green, blue, alpha] = event.pixels[0];
-          const [matching, other] = color === "green" ? [green, red] : [red, green];
-          if (matching >= 96 && matching - Math.max(other, blue) >= 48 && alpha === 255) return event;
+          if (!event.exposed || event.display !== "o0" || event.scene.commit !== input.result) continue;
+          if (event.maskRead === "pending") return undefined;
+          if (event.maskRead !== "ready") throw new Error("Missing foreground mask at frame " + event.frame + ": " + event.maskRead);
+          const matches = ([r, g, b, a]) => {
+            const [matching, other] = color === "green" ? [g, r] : [r, g];
+            return matching >= 96 && matching - Math.max(other, b) >= 48 && a >= 240;
+          };
+          if (event.pixels[0][3] === 255 && matches(event.pixels[0]) && matches(event.masks.center)
+            && !matches(event.masks.behindCenter) && !matches(event.pixels[2])) return event;
         }
       },
       last: () => previous,
       resources: () => ({
-        frame, dimensions: [canvas.width, canvas.height],
+        frame, at: performance.now(), dimensions: [canvas.width, canvas.height],
         ownership: { histories: [...allocations].filter(([, kind]) => kind === "history").map(([id]) => id),
           transients: [...allocations].filter(([, kind]) => kind === "transient").map(([id]) => id) },
         rendererMemory: { ...renderer.info.memory }, runningFrame: scheduled() != null,
@@ -367,6 +397,7 @@ function installProbe() {
         backendStillReferencesContext: backend.isWebGLBackend ? backend.gl === context : undefined,
         samplerBlits: [...samplerBlits],
         completedSubmissions, offscreenSubmissions, canvasTargetInBackend: backend.has(canvasTarget),
+        otherSubmissions: { ...otherSubmissions },
         liveGpuTextures: [...gpuTextures], outputHookAttached: Boolean(runtime._outputFrameHook),
       }),
       ledger: () => ledger,
@@ -405,6 +436,7 @@ function measurement(trace, from, until) {
 const browser = await chromium.launch({ channel: "chrome" });
 const loadedAssets = [];
 let page;
+const screenshotPoints = [0.5, 0.11, 0.89];
 log.browser = browser.version();
 try {
   log.viewport = { width: 1280, height: 980, dpr: 1 };
@@ -417,6 +449,11 @@ try {
     await context.addInitScript(installStageEvidence);
     await context.addInitScript(installProbe);
     page = await context.newPage();
+    await page.exposeFunction("captureHeldCompositor", async (event) => {
+      const filename = "rejected-retained-visible-" + event.frame + ".png";
+      const shot = await visibleStageScreenshot(page, path.join(directory, filename), screenshotPoints);
+      return { ...shot, filename, signal: event };
+    });
     page.on("response", (response) => {
       if (!["document", "script", "stylesheet"].includes(response.request().resourceType())) return;
       loadedAssets.push(response.body().then((body) => ({
@@ -447,13 +484,23 @@ try {
     assert.equal(trace.reader.pending, 0);
     assert.equal(trace.maskPending, false);
     if (!trace.pixels) return;
-    const missing = trace.frames.slice(1).filter((frame) => frame.readback !== "ready"
-      || (frame.maskRead && frame.maskRead !== "ready"));
+    const missing = trace.frames.slice(1).filter((frame) => frame.readback !== "ready" || frame.maskRead !== "ready");
     assert.deepEqual(missing, [], "No stage read may be skipped or left pending");
   }
   const nextDraw = (frame) => page.waitForFunction((number) => window.timingProbe.last().frame > number, frame);
+  async function checkVerticalAlignment() {
+    await invoke("gradient(0).out(o1); render(o1);");
+    const control = await page.evaluate(() => window.timingProbe.verticalControl());
+    (log.verticalControls ??= []).push(control);
+    assert.equal(control.display, "o1");
+    assert.ok(Math.abs(control.rows[0].stage[1] - control.rows[1].stage[1]) >= 100);
+    for (const { stage, source } of control.rows) {
+      assert.ok(stage.every((channel, index) => Math.abs(channel - source[index]) <= 2));
+    }
+  }
 
   await openFreshPage();
+  await checkVerticalAlignment();
   await invoke(setup(red));
   const initial = await resourceState();
   log.renderer = initial.backend;
@@ -494,19 +541,24 @@ try {
     return match;
   }
   const ink = ([red, green, blue]) => red >= 96 && green >= 96 && blue <= 60;
-  async function saveImage(name, { png, ...event }, match) {
-    const filename = `${name}-${event.frame}.png`;
-    await writeFile(path.join(directory, filename), Buffer.from(png.split(",")[1], "base64"));
-    (log.screenshots ??= []).push({ ...event, filename, measuredFrame: match.frame });
-    assert.ok(event.frame >= match.frame);
-    assert.equal(event.commit, match.scene.commit);
-    assert.equal(event.display, "o0");
-    const [red, green, blue, alpha] = event.pixels[0];
-    if (name === "rejected-retained") assert.ok(red - Math.max(green, blue) >= 48 && alpha === 255 && ink(event.pixels[1]));
+  const retainsMarker = ({ scene, pixels, exposed, display }, commit) => exposed && display === "o0"
+    && scene.commit === commit && pixels?.[0][0] - Math.max(pixels?.[0][1], pixels?.[0][2]) >= 48 && ink(pixels[1]);
+  function recordImage(name, receipt, match) {
+    (log.screenshots ??= []).push({ ...receipt, measuredFrame: match.frame });
+    for (const { draw } of [receipt.before, receipt.after]) {
+      assert.ok(draw.frame >= match.frame);
+      assert.equal(draw.commit, match.scene.commit);
+      assert.equal(draw.display, "o0");
+    }
+    const [red, green, blue, alpha] = receipt.after.pixels[0];
+    if (name === "rejected-retained") assert.ok(red - Math.max(green, blue) >= 48 && alpha === 255 && ink(receipt.after.pixels[1]));
     else assert.ok(green - Math.max(red, blue) >= 48 && alpha === 255);
   }
-  const corroborate = async (name, match) =>
-    saveImage(name, await page.evaluate(() => window.timingProbe.corroborate()), match);
+  const corroborate = async (name, match) => {
+    const filename = `${name}-visible.png`;
+    const shot = await visibleStageScreenshot(page, path.join(directory, filename), screenshotPoints);
+    recordImage(name, { ...shot, filename }, match);
+  };
   await invoke(seed);
   await startTrace(true);
   await nextDraw((await last()).frame + 5);
@@ -541,12 +593,13 @@ try {
     await startTrace(true, keepScreenshot);
     await nextDraw((await last()).frame + 6);
     await invoke(bad, "Rejected timing cue");
-    const retained = await last();
-    await page.waitForFunction(() => {
-      const trace = window.timingProbe.snapshot();
-      const time = trace.inputs[0]?.rejection?.at;
-      return time && trace.frames.some(({ at }) => at > time);
-    });
+    const handle = await page.waitForFunction(() => window.timingProbe.firstAfterRejection());
+    const retained = await handle.jsonValue();
+    await handle.dispose();
+    const rejectedInput = await page.evaluate(() => window.timingProbe.snapshot().inputs[0]);
+    log.inFlight.firstAfterRejection = retained;
+    assert.ok(retainsMarker(retained, rejectedInput.priorScene),
+      "The first presented draw after rejection must retain the red mesh and yellow history before correction");
     await invoke(scene(green));
     const corrected = await waitForColor("green");
     const trace = await stopTrace();
@@ -563,8 +616,7 @@ try {
     const recovery = measurement(trace, trace.inputs[1].at, corrected.at);
     const during = failure.frames.filter(({ at }) => at >= failure.from && at <= failure.until);
     assert.ok(during.length >= 2);
-    assert.ok(during.every(({ scene, pixels }) => scene.commit === retained.scene.commit
-      && pixels[0][0] - Math.max(pixels[0][1], pixels[0][2]) >= 48 && ink(pixels[1])),
+    assert.ok(during.every((event) => retainsMarker(event, retained.scene.commit)),
     "The retained red foreground and yellow history marker must survive each draw through rejection");
     const prior = failure.frames[0];
     assert.ok(prior.pixels && ink(prior.pixels[1]));
@@ -582,12 +634,11 @@ try {
     assert.notEqual(corrected.scene.commit, trace.inputs[1].priorScene);
     if (keepScreenshot) {
       const screenshot = trace.heldImage;
-      assert.ok(screenshot, "A corroborating canvas PNG must be captured before the rejection");
-      const match = during.find(({ frame }) => frame === screenshot.frame);
+      assert.ok(screenshot, trace.heldError ?? "A visible screenshot must be captured before the rejection");
+      const match = during.find(({ frame }) => frame === screenshot.signal.frame);
       assert.ok(match);
-      assert.deepEqual(screenshot.pixels, match.pixels);
-      await saveImage("rejected-retained", screenshot, match);
-      delete trace.heldImage;
+      assert.ok(screenshot.before.at >= failure.from && screenshot.after.at < failure.until);
+      recordImage("rejected-retained", screenshot, match);
       await corroborate("corrected-green", corrected);
     }
     await invoke(noFeedback);
@@ -655,6 +706,9 @@ try {
   await page.evaluate(() => window.timingProbe.disposeReader());
   await page.getByRole("button", { name: "Shutdown" }).click();
   await status.filter({ hasText: /^Shut down$/ }).waitFor();
+  log.shutdownLabel = await resourceState();
+  await page.waitForFunction(() => window.timingProbe.resources().lifecycle
+    .some(({ event }) => event === "renderer-dispose-resolved"));
   log.shutdown = await resourceState();
   await page.waitForTimeout(1000);
   const quiet = await resourceState();
@@ -663,6 +717,8 @@ try {
   assert.equal(quiet.frame, log.shutdown.frame);
   assert.equal(quiet.completedSubmissions, log.shutdown.completedSubmissions);
   assert.equal(quiet.offscreenSubmissions, log.shutdown.offscreenSubmissions);
+  assert.deepEqual(quiet.otherSubmissions, log.shutdown.otherSubmissions);
+  assert.ok(quiet.at - log.shutdown.at >= 1000);
   assert.equal(quiet.disposed, true);
   assert.equal(quiet.runningFrame, false);
   assert.equal(quiet.outputHookAttached, false);
@@ -681,6 +737,7 @@ try {
   assert.equal(quiet.canvasMounted, true);
   await context.close();
   await openFreshPage();
+  await checkVerticalAlignment();
   await invoke(setup(red));
   for (let index = 0; index < 3; index++) await sequence(false);
   log.remount = await settled();

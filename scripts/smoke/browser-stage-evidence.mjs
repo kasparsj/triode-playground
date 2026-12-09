@@ -1,11 +1,18 @@
+import assert from 'node:assert/strict';
+
 // Install with Playwright.addInitScript so the probes can observe the built app.
 export function installStageEvidence() {
-  const row = (width, height) => ({ width, y: Math.floor(height / 2) });
+  const topRow = (height, fraction) => Math.floor(height * fraction);
+  const outputY = (renderer, height, fraction) => {
+    const y = topRow(height, fraction);
+    return renderer.backend.isWebGLBackend ? height - 1 - y : y;
+  };
   const copy = document.createElement('canvas');
   copy.height = 1;
   const copyContext = copy.getContext('2d', { willReadFrequently: true });
-  const stageRow = (canvas) => {
-    const { width, y } = row(canvas.width, canvas.height);
+  const stageRow = (canvas, fraction = 0.5) => {
+    const { width, height } = canvas;
+    const y = topRow(height, fraction);
     if (copy.width !== width) copy.width = width;
     copyContext.clearRect(0, 0, width, 1);
     copyContext.drawImage(canvas, 0, y, width, 1, 0, 0, width, 1);
@@ -13,7 +20,7 @@ export function installStageEvidence() {
   };
   const outputRow = (renderer, output, fromHalfFloat, fraction = 0.5) => {
     const target = output.history.read;
-    const y = Math.floor(target.height * fraction);
+    const y = outputY(renderer, target.height, fraction);
     const width = target.width;
     const texture = target.texture.uuid;
     return renderer.readRenderTargetPixelsAsync(target, 0, y, width, 1).then((values) => ({
@@ -56,7 +63,8 @@ export function installStageEvidence() {
         event.readback = 'capacity';
         return;
       }
-      const { width, y } = row(canvas.width, canvas.height);
+      const { width, height } = canvas;
+      const y = topRow(height, 0.5);
       const bytes = Math.ceil(width * 4 / 256) * 256;
       if (bytes !== capacity) {
         if (pending.size) {
@@ -128,5 +136,37 @@ export function installStageEvidence() {
     }
     return { capture, drain, dispose, stats: () => ({ limit, peak, dropped, pending: pending.size }) };
   }
-  window.stageEvidence = { stageRow, outputRow, createCanvasReader };
+  window.stageEvidence = { stageRow, outputRow, outputY, createCanvasReader };
+}
+export async function visibleStageScreenshot(page, path, fractions) {
+  const before = await page.evaluate((points) => {
+    const canvas = document.querySelector('#playground-canvas');
+    const { x, y, width, height } = canvas.getBoundingClientRect();
+    const clip = { x: Math.ceil(x + scrollX), y: Math.ceil(y + scrollY),
+      width: Math.floor(width) - 1, height: Math.floor(height) - 1 };
+    const exposed = points.every((fraction) => document.elementFromPoint(x + width * fraction, y + height / 2) === canvas);
+    return { clip, exposed, at: performance.now(), draw: window.stageEvidence.lastFrame() };
+  }, fractions);
+  assert.ok(before.exposed, 'The stage canvas must be exposed in the visible page');
+  const png = await page.screenshot({ path, clip: before.clip, scale: 'css' });
+  const after = await page.evaluate(async ({ image, points }) => {
+    const canvas = document.querySelector('#playground-canvas');
+    const { x, y, width, height } = canvas.getBoundingClientRect();
+    const exposed = points.every((fraction) => document.elementFromPoint(x + width * fraction, y + height / 2) === canvas);
+    const at = performance.now();
+    const draw = window.stageEvidence.lastFrame();
+    const blob = await (await fetch('data:image/png;base64,' + image)).blob();
+    const bitmap = await createImageBitmap(blob);
+    const sample = document.createElement('canvas');
+    sample.width = bitmap.width;
+    sample.height = 1;
+    const context = sample.getContext('2d', { willReadFrequently: true });
+    context.drawImage(bitmap, 0, Math.floor(bitmap.height / 2), bitmap.width, 1, 0, 0, bitmap.width, 1);
+    bitmap.close();
+    const pixels = points.map((fraction) =>
+      Array.from(context.getImageData(Math.floor(sample.width * fraction), 0, 1, 1).data));
+    return { at, draw, exposed, pixels };
+  }, { image: png.toString('base64'), points: fractions });
+  assert.ok(after.exposed, 'The stage canvas must remain exposed through capture');
+  return { before, after };
 }

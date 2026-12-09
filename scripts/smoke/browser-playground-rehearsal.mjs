@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium, firefox } from "playwright";
-import { installStageEvidence } from "./browser-stage-evidence.mjs";
+import { installStageEvidence, visibleStageScreenshot } from "./browser-stage-evidence.mjs";
 
 const browserName = process.argv.includes("--firefox") ? "firefox" : "chromium";
 const browser = await (browserName === "firefox" ? firefox : chromium).launch(
@@ -38,7 +38,6 @@ await page.addInitScript(() => {
     }));
     const recent = [];
     let rows;
-    let still;
     let overlap;
     let scoreEnd;
     let ending;
@@ -64,6 +63,8 @@ await page.addInitScript(() => {
           return pixels.slice(offset, offset + 4);
         }),
         size: [canvas.width, canvas.height], display: args[1].label,
+        exposed: document.querySelector("#stage-fallback").hidden && !canvas.hidden
+          && document.visibilityState === "visible",
         scene: host.inspect(synth.o2),
         publications: o.map((output) => host.inspect(output).commit),
         graphs: graphs(),
@@ -75,7 +76,19 @@ await page.addInitScript(() => {
       if (recent.length > 32) recent.shift();
       const input = inputs.at(-1);
       if (input && input.presentations.length < 45) input.presentations.push(last);
-      if (overlap) overlap.push(last);
+      if (overlap) {
+        const event = { ...last };
+        overlap.frames.push(event);
+        const samples = [0, 1, 2].map(async (index) => {
+          const { rgba, width } = await outputRow(runtime.renderer, o[index], DataUtils.fromHalfFloat);
+          return points.map((fraction) => {
+            const offset = Math.floor(width * fraction) * 4;
+            return rgba.slice(offset, offset + 4);
+          });
+        });
+        overlap.pending.push(Promise.all(samples).then((outputs) => { event.outputs = outputs; },
+          (error) => { event.readError = error.message; }));
+      }
       if (rows && rows.frames.length < rows.limit) {
         const encode = (rgba) => btoa(String.fromCharCode(...rgba));
         const capture = { ...last, pixels: encode(pixels), state: "pending" };
@@ -86,14 +99,10 @@ await page.addInitScript(() => {
           capture.state = "ready";
         }, (error) => { capture.state = error.message; }));
       }
-      if (still) {
-        const resolve = still;
-        still = undefined;
-        resolve({ ...last, png: canvas.toDataURL("image/png") });
-      }
       return result;
     };
     window.rehearsalState = () => last;
+    window.stageEvidence.lastFrame = window.rehearsalState;
     const run = host.run.bind(host);
     host.run = (lease, evaluate, options) => {
       const input = inputs.at(-1);
@@ -116,7 +125,6 @@ await page.addInitScript(() => {
       });
     };
     window.rehearsalCapture = {
-      recent: () => recent,
       scheduleEnd: () => {
         const start = performance.now();
         scoreEnd = start + 90000;
@@ -130,15 +138,15 @@ await page.addInitScript(() => {
         await Promise.all(capture.pending);
         return capture.frames;
       },
-      still: () => new Promise((resolve) => { still = resolve; }),
-      startOverlap: () => { overlap = []; },
-      finishOverlap: () => {
+      startOverlap: () => { overlap = { frames: [], pending: [] }; },
+      finishOverlap: async () => {
         const result = overlap;
         overlap = undefined;
-        return result;
+        await Promise.all(result.pending);
+        return result.frames;
       },
       partial: () => ({
-        rows: rows?.frames, overlap, recent, inputs,
+        rows: rows?.frames, overlap: overlap?.frames, recent, inputs,
       }),
     };
   };
@@ -232,7 +240,7 @@ renderScene(<>
       assert.equal(input.hostStartedAt, undefined);
       assert.match(input.rejection.message, /^Parse:/);
     }
-    const followingDraws = label === "Foreground composite with trails" || expected === "Parse:" ? 54 : 16;
+    const followingDraws = ["Foreground composite with trails", "Motion edit"].includes(label) || expected === "Parse:" ? 54 : 16;
     await drawAfter((await state()).frame, followingDraws);
     const raw = await page.evaluate(() => window.rehearsalCapture.finish());
     const record = { label, input, initiated, status: message, before, frames: raw };
@@ -248,24 +256,28 @@ renderScene(<>
     } else {
       assert.ok(!sameGraph(input.graphs, before.graphs), "The new Run must install a new graph");
     }
-    const candidates = frames.filter((event) => Number.isFinite(commit)
+    const candidates = frames.filter((event) => event.exposed && (Number.isFinite(commit)
       ? event.presentedAt >= input.at && sameGraph(event.graphs, input.graphs)
-      : event.presentedAt >= input.rejection.at && sameGraph(event.graphs, before.graphs));
+      : event.presentedAt >= input.rejection.at && sameGraph(event.graphs, before.graphs)));
     assert.ok(candidates.length > 2, label);
     const after = verify(pre, candidates, frames) ?? candidates[0];
     record.firstSubmittedFrame = Number.isFinite(commit) ? candidates[0].frame : null;
     record.match = after.frame;
     if (after.trail) record.trail = after.trail;
+    if (after.motion) record.motion = after.motion;
     assert.ok(after, label);
     assert.ok(after.frame > before.frame);
     assert.ok(after.presentedAt >= input.at);
-    const { png, ...corroboration } = await page.evaluate(() => window.rehearsalCapture.still());
-    corroboration.screenshot = `${String(second).padStart(2, "0")}-${browserName}-stage-${corroboration.frame}.png`;
-    await writeFile(path.join(evidence, corroboration.screenshot), Buffer.from(png.split(",")[1], "base64"));
-    record.corroboration = corroboration;
-    assert.ok(corroboration.frame > after.frame && corroboration.presentedAt >= after.presentedAt);
-    assert.equal(corroboration.display, after.display);
-    assert.ok(sameGraph(corroboration.graphs, after.graphs));
+    const screenshot = `${String(second).padStart(2, "0")}-${browserName}-visible.png`;
+    const points = [0.12, 0.3, 0.41, 0.46, 0.5, 0.54, 0.59, 0.7, 0.88];
+    const visible = await visibleStageScreenshot(page, path.join(evidence, screenshot), points);
+    record.corroboration = { screenshot, ...visible };
+    for (const { draw } of [visible.before, visible.after]) {
+      assert.ok(draw.frame >= after.frame && draw.presentedAt >= after.presentedAt);
+      assert.equal(draw.display, after.display);
+      assert.ok(sameGraph(draw.graphs, after.graphs));
+    }
+    assertVisibleCue(label, visible.after.pixels);
     return record;
   }
 
@@ -277,7 +289,30 @@ renderScene(<>
   const output = (event, slot, x) => point(event.outputs[slot].rgba, x);
   const gray = ([r, g, b]) => Math.max(r, g, b) - Math.min(r, g, b) <= 5;
   const blue = ([r, g, b]) => b - g >= 8 && g - r >= 8;
+  function assertVisibleCue(label, pixels) {
+    const foreground = pixels.slice(2, 7);
+    const background = [...pixels.slice(0, 2), ...pixels.slice(-2)];
+    if (label === "Moving background") {
+      assert.ok(pixels.every(gray) && pixels.some(([r]) => r > 20));
+    } else if (label === "Audience palette input 7" || label === "Material edit") {
+      assert.ok(pixels.filter(blue).length >= 2);
+    } else if (label === "Foreground composite with trails") {
+      assert.ok(foreground.some(([r, g, b]) => g > Math.max(r, b) && g > 6));
+      assert.ok(background.some(blue));
+    } else if (label === "Prepared ending") {
+      assert.ok(pixels.every(([r, g, b]) => b > g && g > r && b < 60 && near([r, g, b], pixels[0].slice(0, 3), 2)));
+    } else {
+      assert.ok(foreground.some(([r, g, b]) => r > 15 && gray([r, g, b])));
+      assert.ok(background.some(blue));
+    }
+  }
   const nearStage = (event, slot, x) => near(point(event.pixels, x), output(event, slot, x));
+  const layer = (background, foreground) => {
+    const alpha = foreground[3] / 255;
+    return Array.from(background, (value, index) => index === 3 ? Math.min(255, value + foreground[3])
+      : value * (1 - alpha) + foreground[index] * alpha);
+  };
+  const trailBlend = (current, history) => current.map((value, index) => value * 0.85 + history[index] * 0.15);
   const requireMatch = (events, predicate, label) => {
     const match = events.find(predicate);
     assert.ok(match, label);
@@ -294,10 +329,8 @@ renderScene(<>
       const older = output(prev, 0, x);
       const occupied = output(earlier, 2, x);
       const vacated = output(prev, 2, x);
-      const alpha = vacated[3] / 255;
-      const plain = Array.from(background, (value, i) => i === 3 ? Math.min(255, value + vacated[3])
-        : value * (1 - alpha) + vacated[i] * alpha);
-      const expected = Array.from(plain, (value, i) => value * 0.85 + older[i] * 0.15);
+      const plain = layer(background, vacated);
+      const expected = trailBlend(plain, older);
       if (older[3] <= 230) return false;
       if (requireVacated && (occupied[3] <= 230 || vacated[3] >= 8 || output(event, 2, x)[3] >= 8)) return false;
       if (near(current, plain, 4) || !near(current, expected, 2) || !nearStage(event, 0, x)) return false;
@@ -356,7 +389,7 @@ renderScene(<>
       return requireMatch(after, (event) => retainedTrail(event, frames), "Fading prior-frame trail in a vacated mesh pixel");
     });
   await cue(40, "Motion edit", starter.replace("y={0.8}", "y={1.4}"),
-    "Scene committed", (before, after) => {
+    "Scene committed", (before, after, frames) => {
       const slope = (events) => {
         const first = events[0];
         const last = events.at(-1);
@@ -370,7 +403,27 @@ renderScene(<>
       assert.equal(first.display, "o0");
       assert.ok(slope(after) > slope(before) + 0.35);
       assert.ok(Math.abs((first.scene.rotation - prior.scene.rotation) - slope(after) * (first.time - prior.time)) < 0.15);
-      assert.ok(after.some((event) => !event.outputs[2].rgba.equals(first.outputs[2].rgba)));
+      const visibleMotion = after.filter((event) => {
+        const producer = previousFrame(frames, event);
+        const earlier = producer && previousFrame(frames, producer);
+        if (!earlier) return false;
+        return someX(event, (x) => {
+          const current = point(event.pixels, x);
+          const oldPixel = point(producer.pixels, x);
+          const foreground = output(producer, 2, x);
+          const background = output(producer, 1, x);
+          const olderForeground = output(earlier, 2, x);
+          const history = output(producer, 0, x);
+          const expected = trailBlend(layer(background, foreground), history);
+          if (foreground[3] < 240 || near(foreground, olderForeground, 10) || near(current, oldPixel, 10)
+            || near(current, background, 10) || !near(current, expected, 3) || !nearStage(event, 0, x)) return false;
+          event.motion = { x, producer: producer.frame, current: [...current], previous: [...oldPixel],
+            foreground: [...foreground], background: [...background], expected };
+          return true;
+        });
+      });
+      assert.ok(visibleMotion.length >= 2, "Visible foreground must move with the faster producer");
+      return visibleMotion[0];
     });
   await cue(50, "Broken JSX", "// @cue writes=o2\nrenderScene(<mesh>, o2);", "Parse:", (before, after, frames) => {
     const prior = before.at(-1);
@@ -401,9 +454,10 @@ renderScene(<>
       assert.equal(after[0].scene.camera, before.at(-1).scene.camera);
       assert.equal(after[0].scene.commit > before.at(-1).scene.commit, true);
     });
+  await page.evaluate(() => window.rehearsalCapture.startOverlap());
+  await drawAfter((await state()).frame, 2);
   const newest = await state();
   const releasedAt = await page.evaluate(() => {
-    window.rehearsalCapture.startOverlap();
     window.releaseRehearsal();
     return performance.now();
   });
@@ -416,15 +470,22 @@ renderScene(<>
   assert.ok(older.bodyCompletedAt >= resumedAt);
   assert.match(older.rejection.message, /superseded/i);
   assert.equal(older.commit, undefined);
-  assert.ok(overlap.length > 2 && overlap[0].frame <= older.bodyCompletedAfterFrame + 1
+  assert.ok(overlap.length > 3 && overlap[0].presentedAt < releasedAt
+    && overlap[0].frame <= older.bodyCompletedAfterFrame + 1
     && overlap.at(-1).frame > older.bodyCompletedAfterFrame);
-  assert.ok(overlap.every((event, index) => event.frame === overlap[0].frame + index
+  assert.ok(overlap.every((event, index) => event.exposed && event.frame === overlap[0].frame + index
     && event.display === newest.display && event.scene.commit === newest.scene.commit
     && event.scene.mesh === newest.scene.mesh && event.scene.camera === newest.scene.camera
-    && sameGraph(event.graphs, newest.graphs)));
+    && sameGraph(event.graphs, newest.graphs) && sameGraph(event.publications, newest.publications)
+    && !event.readError && event.outputs));
+  assert.ok(overlap.slice(1).every((event, index) => {
+    const [history, background, foreground] = overlap[index].outputs;
+    return event.samples.every((stage, point) => near(stage, event.outputs[0][point], 3)
+      && near(stage, trailBlend(layer(background[point], foreground[point]), history[point]), 5));
+  }), "Every held-overlap stage draw must match the newer graph and its preceding producer pixels");
   assert.ok(overlap.some((event) => !sameGraph(event.samples, overlap[0].samples)));
-  assert.ok(overlap.every((event, index) => {
-    const previous = overlap[index - 1] ?? newest;
+  assert.ok(overlap.slice(1).every((event, index) => {
+    const previous = overlap[index];
     const expected = 1.8 * (event.time - previous.time);
     return Math.abs(event.scene.rotation - previous.scene.rotation - expected) < 0.075;
   }), "The newer motion must retain phase through the older cue's completion");
