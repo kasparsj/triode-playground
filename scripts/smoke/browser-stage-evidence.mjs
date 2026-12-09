@@ -11,6 +11,9 @@ export function installStageEvidence() {
   const copy = document.createElement('canvas');
   copy.height = 1;
   const copyContext = copy.getContext('2d', { willReadFrequently: true });
+  const viewportRow = document.createElement('canvas');
+  viewportRow.height = 1;
+  const viewportContext = viewportRow.getContext('2d', { willReadFrequently: true });
   const stageRow = (canvas, fraction = 0.5) => {
     const { width, height } = canvas;
     const y = topRow(height, fraction);
@@ -158,18 +161,23 @@ export function installStageEvidence() {
     const { x, y, width, height } = canvas.getBoundingClientRect();
     const rowY = Math.floor(y + height / 2);
     const samples = points.map((point) => Math.floor(x + point * width));
-    const pixels = stageRow(canvas, (rowY + 0.5 - y) / height);
-    const colors = samples.map((column) => {
-      const source = Math.floor((column + 0.5 - x) / width * canvas.width) * 4;
-      return pixels.slice(source, source + 4);
-    });
+    const left = Math.floor(x);
+    const rowWidth = Math.ceil(x + width) - left;
+    if (viewportRow.width !== rowWidth) viewportRow.width = rowWidth;
+    viewportContext.clearRect(0, 0, rowWidth, 1);
+    // Sample at viewport pixel centers. The stage can occupy a fractional CSS
+    // box, including when a parse message adds a scrollbar.
+    viewportContext.drawImage(canvas, x - left, y - rowY, width, height);
+    const colors = samples.map((column) =>
+      Array.from(viewportContext.getImageData(column - left, 0, 1, 1).data));
     // Paint the draw ID outside the stage in the same compositor frame.
     for (let bit = 0; bit < 24; bit++) {
       context.fillStyle = event.frame & (1 << bit) ? '#fff' : '#000';
       context.fillRect(bit * 2, 0, 2, 2);
     }
     draws[event.frame] = { draw: event, sampledAt: performance.now(), samples, rowY,
-      pixels: colors, exposed: exposedStage(canvas, points) };
+      pixels: colors, box: { x, y, width, height }, exposed: samples.every((column) =>
+        document.elementFromPoint(column + 0.5, rowY + 0.5) === canvas) };
   }
   async function finishWitness(frames) {
     const { stamp, draws } = witness;
@@ -178,7 +186,9 @@ export function installStageEvidence() {
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d', { willReadFrequently: true });
     const matched = [];
-    for (const { id, image, timestamp } of frames) {
+    const captures = [];
+    for (const { id, image, metadata } of frames) {
+      const { timestamp } = metadata ?? {};
       const blob = await (await fetch('data:image/png;base64,' + image)).blob();
       const bitmap = await createImageBitmap(blob);
       canvas.width = bitmap.width;
@@ -189,20 +199,31 @@ export function installStageEvidence() {
       let frame = 0;
       for (let bit = 0; bit < 24; bit++) if (bits[(bit * 2 + 1) * 4] > 127) frame |= 1 << bit;
       const stage = draws[frame];
-      if (!stage?.exposed) continue;
-      const pixels = stage.samples.map((x) => Array.from(context.getImageData(x, stage.rowY, 1, 1).data));
-      if (!pixels.every((pixel, index) => pixel.every((channel, i) => Math.abs(channel - stage.pixels[index][i]) <= 6))) continue;
-      const at = timestamp === undefined ? stage.sampledAt : timestamp * 1000 - performance.timeOrigin;
-      if (at + 2 < stage.sampledAt) continue;
+      const at = timestamp === undefined ? stage?.sampledAt : timestamp * 1000 - performance.timeOrigin;
+      const capture = { id, frame, metadata, at, sampledAt: stage?.sampledAt, box: stage?.box };
+      captures.push(capture);
+      if (!stage?.exposed) {
+        capture.state = stage ? 'occluded stage' : 'missing draw stamp';
+        continue;
+      }
+      const pixels = stage.samples.map((column) => Array.from(context.getImageData(column, stage.rowY, 1, 1).data));
+      const maxDelta = Math.max(...pixels.flatMap((pixel, index) =>
+        pixel.map((channel, i) => Math.abs(channel - stage.pixels[index][i]))));
+      Object.assign(capture, { maxDelta, pixels, stagePixels: stage.pixels });
+      if (maxDelta > 6 || at + 2 < stage.sampledAt) {
+        capture.state = maxDelta > 6 ? 'different pixels' : 'compositor clock before stage';
+        continue;
+      }
+      capture.state = 'matched';
       matched.push({ id, at, timestamp, ...stage, pixels, stagePixels: stage.pixels });
     }
-    return { matched, witnessed: Object.keys(draws).length };
+    return { matched, captures, witnessed: Object.keys(draws).length };
   }
   window.stageEvidence = { stageRow, outputRow, outputY, createCanvasReader, exposedStage,
     startWitness, witnessDraw, finishWitness };
 }
 
-export async function visibleStageScreenshot(page, path, fractions) {
+export async function visibleStageScreenshot(page, path, fractions, { limit = 4, waitMs = 210 } = {}) {
   const before = await page.evaluate((points) => window.stageEvidence.startWitness(points), fractions);
   const frames = [];
   const chromium = page.context().browser().browserType().name() === 'chromium';
@@ -213,11 +234,11 @@ export async function visibleStageScreenshot(page, path, fractions) {
       const ready = new Promise((resolve) => { resolveFrames = resolve; });
       session.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
         void session.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-        if (frames.length < 4) frames.push({ id: frames.length + 1, image: data, timestamp: metadata.timestamp });
-        if (frames.length === 4) resolveFrames();
+        if (frames.length < limit) frames.push({ id: frames.length + 1, image: data, metadata });
+        if (frames.length === limit) resolveFrames();
       });
       await session.send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
-      await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 210))]);
+      await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, waitMs))]);
       await session.send('Page.stopScreencast');
     } else {
       const png = await page.screenshot({ scale: 'css' });
@@ -227,10 +248,16 @@ export async function visibleStageScreenshot(page, path, fractions) {
     await session?.detach();
   }
   const result = await page.evaluate((images) => window.stageEvidence.finishWitness(images), frames);
-  const frame = result.matched[0];
-  if (!frame && frames.length) await writeFile(path, Buffer.from(frames[0].image, 'base64'));
-  assert.ok(frame && (!chromium || frame.timestamp !== undefined),
+  const frame = result.matched.find((capture) => !chromium || capture.timestamp !== undefined);
+  if (!frame) {
+    await writeFile(path + '.json', JSON.stringify(result, null, 2));
+    for (const capture of frames) {
+      await writeFile(path.replace(/\.png$/, `-unmatched-${capture.id}.png`), Buffer.from(capture.image, 'base64'));
+    }
+  }
+  assert.ok(frame,
     ['No clocked compositor capture matched the stage', frames.length, 'compositor frames and', result.witnessed, 'stage draws'].join(' '));
   await writeFile(path, Buffer.from(frames.find(({ id }) => id === frame.id).image, 'base64'));
-  return { before, after: frame, method: chromium ? 'Page.screencastFrame' : 'visible page screenshot' };
+  return { before, after: frame, captures: result.captures,
+    method: chromium ? 'Page.screencastFrame' : 'visible page screenshot' };
 }

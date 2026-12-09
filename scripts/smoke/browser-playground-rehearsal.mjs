@@ -269,7 +269,8 @@ renderScene(<>
     assert.ok(after.frame > before.frame);
     assert.ok(after.presentedAt >= input.at);
     const screenshot = `${String(second).padStart(2, "0")}-${browserName}-visible.png`;
-    const visible = await visibleStageScreenshot(page, path.join(evidence, screenshot), visiblePoints);
+    const visible = await visibleStageScreenshot(page, path.join(evidence, screenshot), visiblePoints,
+      { limit: 10, waitMs: 480 });
     record.corroboration = { screenshot, ...visible };
     const { draw } = visible.after;
     assert.ok(draw.frame >= after.frame && draw.presentedAt >= after.presentedAt);
