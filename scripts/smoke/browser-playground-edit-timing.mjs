@@ -40,6 +40,10 @@ function installProbe([centerX, markerX, controlX]) {
   const ledger = [];
   const callbacks = new Set();
   const listeners = [];
+  let deliveredCallbacks = 0;
+  let deliveredStageResizes = 0;
+  let detachedStageObservers = 0;
+  const stageObservers = new Set();
   const observeType = /^(resize|keydown|keyup|click|wheel|mousedown|mouseup|mousemove|pointerdown|pointerup|pointermove|pointercancel|webglcontextlost|webglcontextrestored)$/;
   const originalAdd = EventTarget.prototype.addEventListener;
   const originalRemove = EventTarget.prototype.removeEventListener;
@@ -48,11 +52,13 @@ function installProbe([centerX, markerX, controlX]) {
   const captureOf = (options) => typeof options === "boolean" ? options : Boolean(options?.capture);
   const appStack = () => /\/assets\/[^/\s)]+\.js/.test(new Error().stack ?? "");
   window.requestAnimationFrame = (callback) => {
+    const owned = appStack();
     const id = request((time) => {
       callbacks.delete(id);
+      if (owned) deliveredCallbacks++;
       callback(time);
     });
-    if (appStack()) callbacks.add(id);
+    if (owned) callbacks.add(id);
     return id;
   };
   window.cancelAnimationFrame = (id) => {
@@ -78,6 +84,26 @@ function installProbe([centerX, markerX, controlX]) {
   EventTarget.prototype.removeEventListener = function (type, callback, options) {
     forget(this, type, callback, captureOf(options));
     return originalRemove.call(this, type, callback, options);
+  };
+  window.ResizeObserver = class extends window.ResizeObserver {
+    constructor(callback) {
+      super((records, observer) => {
+        if (this.observedStage) deliveredStageResizes++;
+        callback(records, observer);
+      });
+    }
+    observe(target, ...args) {
+      if (target.id === "stage-frame" && appStack()) {
+        this.observedStage = true;
+        stageObservers.add(this);
+      }
+      return super.observe(target, ...args);
+    }
+    disconnect() {
+      const result = super.disconnect();
+      if (stageObservers.delete(this)) detachedStageObservers++;
+      return result;
+    }
   };
 
   let trace;
@@ -111,12 +137,14 @@ function installProbe([centerX, markerX, controlX]) {
 
   window.observeTriodePlayground = (runtime, host, scheduled, { DataUtils }) => {
     const { canvas, renderer, presentation } = runtime;
-    const { stageRow, outputRow, outputY, createCanvasReader } = window.stageEvidence;
+    const { stageRow, outputRow, outputY, createCanvasReader, exposedStage, witnessDraw } = window.stageEvidence;
     const reader = createCanvasReader(renderer, canvas, 12);
     const history = runtime.o.flatMap(({ history: { read, write } }) => [read, write]);
     const historyIds = new Set(history.map((target) => target.texture.uuid));
     const textureOwners = new WeakMap();
     const gpuTextures = new Set();
+    const supplies = new WeakMap();
+    const wrappedPasses = new WeakSet();
     const observedCaches = new Set();
     const samplerBlits = new Set();
     const targetPrototype = Object.getPrototypeOf(history[0]);
@@ -186,6 +214,12 @@ function installProbe([centerX, markerX, controlX]) {
       const original = backend[method].bind(backend);
       backend[method] = (...args) => {
         const result = original(...args);
+        if (method === "copyTextureToTexture") {
+          const [source, destination] = args;
+          const receipt = supplies.get(source);
+          if (receipt) supplies.set(destination, receipt);
+          else supplies.delete(destination);
+        }
         otherSubmissions[method]++;
         return result;
       };
@@ -209,6 +243,7 @@ function installProbe([centerX, markerX, controlX]) {
     const destroyTexture = backend.destroyTexture.bind(backend);
     backend.destroyTexture = (texture, ...args) => {
       const result = destroyTexture(texture, ...args);
+      supplies.delete(texture);
       if (gpuTextures.delete(texture?.uuid)) {
         const event = resizing.has(textureOwners.get(texture)) ? "gpu-backing-resize" : "gpu-texture-released";
         ledger.push({ id: texture.uuid, event, at: performance.now() });
@@ -263,6 +298,21 @@ function installProbe([centerX, markerX, controlX]) {
 
     const draw = presentation.draw.bind(presentation);
     let verticalCapture;
+    let activeCover;
+    function watchComposite() {
+      for (const pass of runtime.o[0].passes) {
+        if (wrappedPasses.has(pass)) continue;
+        wrappedPasses.add(pass);
+        const drawPass = pass.draw;
+        pass.draw = function (renderer, target, time, view, ...args) {
+          const [background, foreground] = [runtime.o[1], runtime.o[2]]
+            .map((output) => (view?.histories.get(output) ?? output.history).read);
+          const result = drawPass.call(this, renderer, target, time, view, ...args);
+          supplies.set(target.texture, { background, foreground });
+          return result;
+        };
+      }
+    }
     function point(pixels, fraction) {
       const x = Math.floor(pixels.length / 4 * fraction) * 4;
       return Array.from(pixels.subarray(x, x + 4));
@@ -277,6 +327,9 @@ function installProbe([centerX, markerX, controlX]) {
       if (!submissions) return result;
       const event = { frame: ++frame, at: performance.now(), display: args[1].label, submissions };
       previous = event;
+      watchComposite();
+      activeCover?.remove();
+      activeCover = undefined;
       for (const pass of runtime.o[2].passes) {
         const id = pass.cache?.texture.uuid;
         if (id && !observedCaches.has(id)) {
@@ -296,16 +349,29 @@ function installProbe([centerX, markerX, controlX]) {
       if (trace) {
         event.scene = host.inspect(runtime.o[2]);
         event.size = [canvas.width, canvas.height];
+        const input = trace.inputs.at(-1);
+        if (trace.coverFirst && !trace.coveredFrame && input && event.scene.commit !== input.priorScene) {
+          const [red, green, blue, alpha] = point(new Uint8Array(stageRow(canvas)), centerX);
+          if (green >= 96 && green - Math.max(red, blue) >= 48 && alpha === 255) {
+            activeCover = document.createElement("div");
+            activeCover.style.cssText = "position:absolute;inset:0;z-index:2147483646;background:#f0f";
+            canvas.parentElement.append(activeCover);
+            trace.coveredFrame = event.frame;
+          }
+        }
         event.exposed = document.querySelector("#stage-fallback").hidden && !canvas.hidden
-          && document.visibilityState === "visible";
+          && document.visibilityState === "visible" && exposedStage(canvas, [centerX, markerX, controlX]);
         trace.frames.push(event);
         if (trace.pixels) {
+          const composite = args[1].history.read.texture;
+          const source = supplies.get(composite);
+          if (source) event.producers = { composite: composite.uuid,
+            foreground: source.foreground.texture.uuid, background: source.background.texture.uuid };
           reader.capture(event, (pixels) => { event.pixels = [centerX, markerX, controlX].map((x) => point(pixels, x)); });
           event.maskPendingBefore = trace.maskQueue.size;
           if (trace.maskQueue.size < 12) {
             const captured = trace;
-            const sample = (index, fractions) => {
-              const target = runtime.o[index].history.read;
+            const sample = (target, fractions) => {
               const points = fractions.map((fraction) => Math.floor(target.width * fraction));
               const first = Math.min(...points);
               const width = Math.max(...points) - first + 1;
@@ -316,7 +382,10 @@ function installProbe([centerX, markerX, controlX]) {
                 }));
             };
             event.maskRead = "pending";
-            const pending = Promise.all([sample(2, [centerX, markerX]), sample(1, [markerX, centerX, controlX])])
+            const pending = Promise.all([
+              sample(source?.foreground ?? runtime.o[2].history.read, [centerX, markerX]),
+              sample(source?.background ?? runtime.o[1].history.read, [markerX, centerX, controlX]),
+            ])
               .then(([[center, marker], [background, behindCenter, side]]) => {
                 event.masks = { center, marker, background, behindCenter, side };
                 event.maskRead = "ready";
@@ -326,6 +395,7 @@ function installProbe([centerX, markerX, controlX]) {
           } else event.maskRead = "capacity";
         }
       }
+      witnessDraw(canvas, { frame, at: event.at, display: event.display, commit: host.inspect(runtime.o[2]).commit });
       const gate = trace?.gates.at(-1);
       if (trace?.heldScreenshot && !trace.heldCapture && gate
         && event.at >= gate.preparedAt + 45 && event.at < gate.scheduledAt) {
@@ -340,12 +410,9 @@ function installProbe([centerX, markerX, controlX]) {
       const { maskQueue, heldCapture, ...result } = capture;
       return { ...result, maskPending: maskQueue.size !== 0, reader: reader.stats() };
     };
-    window.stageEvidence.lastFrame = () => ({
-      frame, at: previous?.at, display: previous?.display, commit: host.inspect(runtime.o[2]).commit,
-    });
     window.timingProbe = {
-      start({ pixels, heldScreenshot }) {
-        trace = { pixels, heldScreenshot, frames: [previous], inputs: [], gates: [], status: [], maskQueue: new Set() };
+      start({ pixels, heldScreenshot, coverFirst }) {
+        trace = { pixels, heldScreenshot, coverFirst, frames: [previous], inputs: [], gates: [], status: [], maskQueue: new Set() };
         return previous?.frame ?? 0;
       },
       async finish() {
@@ -374,15 +441,17 @@ function installProbe([centerX, markerX, controlX]) {
           if (event.at < input.at) continue;
           if (event.readback === "pending") return undefined;
           if (event.readback !== "ready") throw new Error("Missing destination canvas read at frame " + event.frame + ": " + event.readback);
-          if (!event.exposed || event.display !== "o0" || event.scene.commit !== input.result) continue;
+          if (!event.exposed || event.display !== "o0" || event.scene.commit !== input.result || !event.producers) continue;
           if (event.maskRead === "pending") return undefined;
           if (event.maskRead !== "ready") throw new Error("Missing foreground mask at frame " + event.frame + ": " + event.maskRead);
           const matches = ([r, g, b, a]) => {
             const [matching, other] = color === "green" ? [g, r] : [r, g];
             return matching >= 96 && matching - Math.max(other, b) >= 48 && a >= 240;
           };
+          const blue = ([r, g, b, a]) => a === 255 && r <= 14 && g <= 27 && b <= 143 && b >= 2 * Math.max(r, g);
           if (event.pixels[0][3] === 255 && matches(event.pixels[0]) && matches(event.masks.center)
-            && !matches(event.masks.behindCenter) && !matches(event.pixels[2])) return event;
+            && event.pixels[0].every((value, i) => Math.abs(value - event.masks.center[i]) <= 3)
+            && blue(event.masks.behindCenter) && blue(event.masks.side) && blue(event.pixels[2])) return event;
         }
       },
       last: () => previous,
@@ -392,6 +461,7 @@ function installProbe([centerX, markerX, controlX]) {
           transients: [...allocations].filter(([, kind]) => kind === "transient").map(([id]) => id) },
         rendererMemory: { ...renderer.info.memory }, runningFrame: scheduled() != null,
         pendingCallbacks: [...callbacks], bindings: listeners.map(({ type }) => type),
+        deliveredCallbacks, deliveredStageResizes, detachedStageObservers, stageObservers: stageObservers.size,
         disposed: Boolean(runtime._disposed), backend: runtime.rendering,
         liveStageCanvases: document.querySelectorAll("#stage-frame canvas").length,
         lifecycle, canvasMounted: canvas.isConnected, webglContextLost: context.isContextLost?.(),
@@ -480,8 +550,8 @@ try {
   };
   const last = () => page.evaluate(() => window.timingProbe.last());
   const resourceState = () => page.evaluate(() => window.timingProbe.resources());
-  const startTrace = (pixels, heldScreenshot = false) => page.evaluate((capture) =>
-    window.timingProbe.start(capture), { pixels, heldScreenshot });
+  const startTrace = (pixels, heldScreenshot = false, coverFirst = false) => page.evaluate((capture) =>
+    window.timingProbe.start(capture), { pixels, heldScreenshot, coverFirst });
   const stopTrace = () => page.evaluate(() => window.timingProbe.finish());
   function assertReads(trace) {
     assert.equal(trace.reader.pending, 0);
@@ -544,15 +614,17 @@ try {
     return match;
   }
   const ink = ([red, green, blue]) => red >= 96 && green >= 96 && blue <= 60;
+  const blueControl = ([red, green, blue, alpha]) => alpha === 255 && red <= 14 && green <= 27
+    && blue <= 143 && blue >= 2 * Math.max(red, green);
   const retainsMarker = ({ scene, pixels, exposed, display }, commit) => exposed && display === "o0"
     && scene.commit === commit && pixels?.[0][0] - Math.max(pixels?.[0][1], pixels?.[0][2]) >= 48 && ink(pixels[1]);
   function recordImage(name, receipt, match) {
     (log.screenshots ??= []).push({ ...receipt, measuredFrame: match.frame });
-    for (const { draw } of [receipt.before, receipt.after]) {
-      assert.ok(draw.frame >= match.frame);
-      assert.equal(draw.commit, match.scene.commit);
-      assert.equal(draw.display, "o0");
-    }
+    const { draw, pixels } = receipt.after;
+    assert.ok(draw.frame >= match.frame);
+    assert.equal(draw.commit, match.scene.commit);
+    assert.equal(draw.display, "o0");
+    assert.ok(blueControl(pixels[2]), "The visible-page capture must show the blue background control");
     const [red, green, blue, alpha] = receipt.after.pixels[0];
     if (name === "rejected-retained") assert.ok(red - Math.max(green, blue) >= 48 && alpha === 255 && ink(receipt.after.pixels[1]));
     else assert.ok(green - Math.max(red, blue) >= 48 && alpha === 255);
@@ -576,7 +648,7 @@ try {
   async function sequence(keepScreenshot) {
     log.inFlight = {};
     await invoke(scene(red));
-    await startTrace(true);
+    await startTrace(true, false, keepScreenshot);
     await nextDraw((await last()).frame + 6);
     await invoke(scene(green));
     const changed = await waitForColor("green");
@@ -588,7 +660,12 @@ try {
     assert.notEqual(changed.scene.commit, successTrace.inputs[0].priorScene);
     assert.ok(successTrace.frames.some(({ at, pixels }) => at < successTrace.inputs[0].at && pixels
       && pixels[0][0] - pixels[0][1] >= 48), "Red must be visible before the measured input");
-    if (keepScreenshot) await corroborate("material-green", changed);
+    if (keepScreenshot) {
+      const covered = successTrace.frames.find(({ frame }) => frame === successTrace.coveredFrame);
+      assert.ok(covered && !covered.exposed && covered.scene.commit === changed.scene.commit
+        && covered.frame < changed.frame, "A transient covering must exclude the first green stage draw");
+      await corroborate("material-green", changed);
+    }
 
     await invoke(scene(red));
     await invoke(seed);
@@ -628,7 +705,6 @@ try {
     const masks = during.filter(({ masks }) => masks);
     const beforeMask = trace.frames.findLast(({ at, masks, scene }) => masks && at < failure.from
       && scene.commit === retained.scene.commit);
-    const blueControl = ([red, green, blue, alpha]) => blue >= 2 * Math.max(red, green) && alpha === 255;
     assert.ok(beforeMask && masks.length >= 1
       && [beforeMask, ...masks].every(({ masks, pixels }) => masks.center[3] > 240 && masks.marker[3] < 8
       && !ink(masks.background) && blueControl(masks.side) && blueControl(pixels[2])),
@@ -726,6 +802,10 @@ try {
   assert.equal(quiet.runningFrame, false);
   assert.equal(quiet.outputHookAttached, false);
   assert.equal(quiet.pendingCallbacks.length, 0);
+  assert.equal(quiet.deliveredCallbacks, log.shutdown.deliveredCallbacks);
+  assert.equal(quiet.deliveredStageResizes, log.shutdown.deliveredStageResizes);
+  assert.ok(warmed.stageObservers > 0 && quiet.detachedStageObservers >= warmed.stageObservers);
+  assert.equal(quiet.stageObservers, 0);
   assert.equal(quiet.ownership.histories.length + quiet.ownership.transients.length, 0);
   assert.equal(quiet.samplerBlits.length, 0);
   assert.deepEqual(quiet.liveGpuTextures, []);

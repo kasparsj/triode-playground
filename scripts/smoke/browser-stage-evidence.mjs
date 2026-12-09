@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
 
 // Install with Playwright.addInitScript so the probes can observe the built app.
 export function installStageEvidence() {
@@ -136,39 +137,100 @@ export function installStageEvidence() {
     }
     return { capture, drain, dispose, stats: () => ({ limit, peak, dropped, pending: pending.size }) };
   }
-  window.stageEvidence = { stageRow, outputRow, outputY, createCanvasReader };
+  function exposedStage(canvas, points) {
+    const box = canvas.getBoundingClientRect();
+    return points.every((fraction) => document.elementFromPoint(box.x + box.width * fraction, box.y + box.height / 2) === canvas);
+  }
+
+  let witness;
+  function startWitness(points) {
+    const stamp = document.createElement('canvas');
+    stamp.width = 48;
+    stamp.height = 2;
+    stamp.style.cssText = 'position:fixed;left:0;top:0;width:48px;height:2px;z-index:2147483647;pointer-events:none';
+    document.body.append(stamp);
+    witness = { points, stamp, context: stamp.getContext('2d'), draws: {} };
+    return { at: performance.now(), origin: performance.timeOrigin };
+  }
+  function witnessDraw(canvas, event) {
+    if (!witness) return;
+    const { points, context, draws } = witness;
+    const { x, y, width, height } = canvas.getBoundingClientRect();
+    const rowY = Math.floor(y + height / 2);
+    const samples = points.map((point) => Math.floor(x + point * width));
+    const pixels = stageRow(canvas, (rowY + 0.5 - y) / height);
+    const colors = samples.map((column) => {
+      const source = Math.floor((column + 0.5 - x) / width * canvas.width) * 4;
+      return pixels.slice(source, source + 4);
+    });
+    // Paint the draw ID outside the stage in the same compositor frame.
+    for (let bit = 0; bit < 24; bit++) {
+      context.fillStyle = event.frame & (1 << bit) ? '#fff' : '#000';
+      context.fillRect(bit * 2, 0, 2, 2);
+    }
+    draws[event.frame] = { draw: event, sampledAt: performance.now(), samples, rowY,
+      pixels: colors, exposed: exposedStage(canvas, points) };
+  }
+  async function finishWitness(frames) {
+    const { stamp, draws } = witness;
+    stamp.remove();
+    witness = undefined;
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    const matched = [];
+    for (const { id, image, timestamp } of frames) {
+      const blob = await (await fetch('data:image/png;base64,' + image)).blob();
+      const bitmap = await createImageBitmap(blob);
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      context.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const bits = context.getImageData(0, 1, 48, 1).data;
+      let frame = 0;
+      for (let bit = 0; bit < 24; bit++) if (bits[(bit * 2 + 1) * 4] > 127) frame |= 1 << bit;
+      const stage = draws[frame];
+      if (!stage?.exposed) continue;
+      const pixels = stage.samples.map((x) => Array.from(context.getImageData(x, stage.rowY, 1, 1).data));
+      if (!pixels.every((pixel, index) => pixel.every((channel, i) => Math.abs(channel - stage.pixels[index][i]) <= 6))) continue;
+      const at = timestamp === undefined ? stage.sampledAt : timestamp * 1000 - performance.timeOrigin;
+      if (at + 2 < stage.sampledAt) continue;
+      matched.push({ id, at, timestamp, ...stage, pixels, stagePixels: stage.pixels });
+    }
+    return { matched, witnessed: Object.keys(draws).length };
+  }
+  window.stageEvidence = { stageRow, outputRow, outputY, createCanvasReader, exposedStage,
+    startWitness, witnessDraw, finishWitness };
 }
+
 export async function visibleStageScreenshot(page, path, fractions) {
-  const before = await page.evaluate((points) => {
-    const canvas = document.querySelector('#playground-canvas');
-    const { x, y, width, height } = canvas.getBoundingClientRect();
-    const clip = { x: Math.ceil(x + scrollX), y: Math.ceil(y + scrollY),
-      width: Math.floor(width) - 1, height: Math.floor(height) - 1 };
-    const elements = points.map((fraction) => document.elementFromPoint(x + width * fraction, y + height / 2));
-    const hits = elements.map((element) => element?.id || element?.tagName);
-    return { clip, hits, exposed: elements.every((element) => element === canvas), at: performance.now(),
-      draw: window.stageEvidence.lastFrame() };
-  }, fractions);
-  assert.ok(before.exposed, 'The visible stage is covered at the sampled positions: ' + before.hits.join(', '));
-  const png = await page.screenshot({ path, clip: before.clip, scale: 'css' });
-  const after = await page.evaluate(async ({ image, points }) => {
-    const canvas = document.querySelector('#playground-canvas');
-    const { x, y, width, height } = canvas.getBoundingClientRect();
-    const exposed = points.every((fraction) => document.elementFromPoint(x + width * fraction, y + height / 2) === canvas);
-    const at = performance.now();
-    const draw = window.stageEvidence.lastFrame();
-    const blob = await (await fetch('data:image/png;base64,' + image)).blob();
-    const bitmap = await createImageBitmap(blob);
-    const sample = document.createElement('canvas');
-    sample.width = bitmap.width;
-    sample.height = 1;
-    const context = sample.getContext('2d', { willReadFrequently: true });
-    context.drawImage(bitmap, 0, Math.floor(bitmap.height / 2), bitmap.width, 1, 0, 0, bitmap.width, 1);
-    bitmap.close();
-    const pixels = points.map((fraction) =>
-      Array.from(context.getImageData(Math.floor(sample.width * fraction), 0, 1, 1).data));
-    return { at, draw, exposed, pixels };
-  }, { image: png.toString('base64'), points: fractions });
-  assert.ok(after.exposed, 'The stage canvas must remain exposed through capture');
-  return { before, after };
+  const before = await page.evaluate((points) => window.stageEvidence.startWitness(points), fractions);
+  const frames = [];
+  const chromium = page.context().browser().browserType().name() === 'chromium';
+  const session = chromium ? await page.context().newCDPSession(page) : undefined;
+  try {
+    if (session) {
+      let resolveFrames;
+      const ready = new Promise((resolve) => { resolveFrames = resolve; });
+      session.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
+        void session.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+        if (frames.length < 4) frames.push({ id: frames.length + 1, image: data, timestamp: metadata.timestamp });
+        if (frames.length === 4) resolveFrames();
+      });
+      await session.send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
+      await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 210))]);
+      await session.send('Page.stopScreencast');
+    } else {
+      const png = await page.screenshot({ scale: 'css' });
+      frames.push({ id: 1, image: png.toString('base64') });
+    }
+  } finally {
+    await session?.detach();
+  }
+  const result = await page.evaluate((images) => window.stageEvidence.finishWitness(images), frames);
+  const frame = result.matched[0];
+  if (!frame && frames.length) await writeFile(path, Buffer.from(frames[0].image, 'base64'));
+  assert.ok(frame && (!chromium || frame.timestamp !== undefined),
+    ['No clocked compositor capture matched the stage', frames.length, 'compositor frames and', result.witnessed, 'stage draws'].join(' '));
+  await writeFile(path, Buffer.from(frames.find(({ id }) => id === frame.id).image, 'base64'));
+  return { before, after: frame, method: chromium ? 'Page.screencastFrame' : 'visible page screenshot' };
 }

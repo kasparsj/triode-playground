@@ -28,7 +28,7 @@ await page.addInitScript(() => {
   window.observeTriodePlayground = (runtime, host, _, { DataUtils }) => {
     const { canvas, synth, o } = runtime;
     const points = [0.12, 0.3, 0.4, 0.5, 0.6, 0.7, 0.88];
-    const { outputRow, stageRow } = window.stageEvidence;
+    const { exposedStage, outputRow, stageRow, witnessDraw } = window.stageEvidence;
     const draw = runtime.presentation.draw.bind(runtime.presentation);
     const graphIds = new WeakMap();
     let serial = 0;
@@ -64,13 +64,14 @@ await page.addInitScript(() => {
         }),
         size: [canvas.width, canvas.height], display: args[1].label,
         exposed: document.querySelector("#stage-fallback").hidden && !canvas.hidden
-          && document.visibilityState === "visible",
+          && document.visibilityState === "visible" && exposedStage(canvas, points),
         scene: host.inspect(synth.o2),
         publications: o.map((output) => host.inspect(output).commit),
         graphs: graphs(),
         targets: o.map(({ history }) => [history.read.texture.uuid, history.write.texture.uuid].sort()),
         renderer: runtime.rendering,
       };
+      witnessDraw(canvas, last);
       recent.push(last);
       if (scoreEnd && !ending && presentedAt >= scoreEnd) ending = last;
       if (recent.length > 32) recent.shift();
@@ -102,7 +103,6 @@ await page.addInitScript(() => {
       return result;
     };
     window.rehearsalState = () => last;
-    window.stageEvidence.lastFrame = window.rehearsalState;
     const run = host.run.bind(host);
     host.run = (lease, evaluate, options) => {
       const input = inputs.at(-1);
@@ -272,11 +272,10 @@ renderScene(<>
     const points = [0.51, 0.53, 0.56, 0.59, 0.62, 0.66, 0.73, 0.81, 0.91];
     const visible = await visibleStageScreenshot(page, path.join(evidence, screenshot), points);
     record.corroboration = { screenshot, ...visible };
-    for (const { draw } of [visible.before, visible.after]) {
-      assert.ok(draw.frame >= after.frame && draw.presentedAt >= after.presentedAt);
-      assert.equal(draw.display, after.display);
-      assert.ok(sameGraph(draw.graphs, after.graphs));
-    }
+    const { draw } = visible.after;
+    assert.ok(draw.frame >= after.frame && draw.presentedAt >= after.presentedAt);
+    assert.equal(draw.display, after.display);
+    assert.ok(sameGraph(draw.graphs, after.graphs));
     assertVisibleCue(label, visible.after.pixels);
     return record;
   }
