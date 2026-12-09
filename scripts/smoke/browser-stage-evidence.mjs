@@ -144,10 +144,12 @@ export async function visibleStageScreenshot(page, path, fractions) {
     const { x, y, width, height } = canvas.getBoundingClientRect();
     const clip = { x: Math.ceil(x + scrollX), y: Math.ceil(y + scrollY),
       width: Math.floor(width) - 1, height: Math.floor(height) - 1 };
-    const exposed = points.every((fraction) => document.elementFromPoint(x + width * fraction, y + height / 2) === canvas);
-    return { clip, exposed, at: performance.now(), draw: window.stageEvidence.lastFrame() };
+    const elements = points.map((fraction) => document.elementFromPoint(x + width * fraction, y + height / 2));
+    const hits = elements.map((element) => element?.id || element?.tagName);
+    return { clip, hits, exposed: elements.every((element) => element === canvas), at: performance.now(),
+      draw: window.stageEvidence.lastFrame() };
   }, fractions);
-  assert.ok(before.exposed, 'The stage canvas must be exposed in the visible page');
+  assert.ok(before.exposed, 'The visible stage is covered at the sampled positions: ' + before.hits.join(', '));
   const png = await page.screenshot({ path, clip: before.clip, scale: 'css' });
   const after = await page.evaluate(async ({ image, points }) => {
     const canvas = document.querySelector('#playground-canvas');

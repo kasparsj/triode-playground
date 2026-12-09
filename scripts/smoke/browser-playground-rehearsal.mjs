@@ -269,7 +269,7 @@ renderScene(<>
     assert.ok(after.frame > before.frame);
     assert.ok(after.presentedAt >= input.at);
     const screenshot = `${String(second).padStart(2, "0")}-${browserName}-visible.png`;
-    const points = [0.12, 0.3, 0.41, 0.46, 0.5, 0.54, 0.59, 0.7, 0.88];
+    const points = [0.51, 0.53, 0.56, 0.59, 0.62, 0.66, 0.73, 0.81, 0.91];
     const visible = await visibleStageScreenshot(page, path.join(evidence, screenshot), points);
     record.corroboration = { screenshot, ...visible };
     for (const { draw } of [visible.before, visible.after]) {
@@ -283,15 +283,15 @@ renderScene(<>
 
   const someX = (event, test) => {
     const width = event.outputs[0].width;
-    for (let x = 1; x < width - 1; x++) if (test(x)) return true;
+    for (let x = Math.ceil(width * 0.51); x < width - 1; x++) if (test(x)) return true;
     return false;
   };
   const output = (event, slot, x) => point(event.outputs[slot].rgba, x);
   const gray = ([r, g, b]) => Math.max(r, g, b) - Math.min(r, g, b) <= 5;
   const blue = ([r, g, b]) => b - g >= 8 && g - r >= 8;
   function assertVisibleCue(label, pixels) {
-    const foreground = pixels.slice(2, 7);
-    const background = [...pixels.slice(0, 2), ...pixels.slice(-2)];
+    const foreground = pixels.slice(0, 5);
+    const background = pixels.slice(-3);
     if (label === "Moving background") {
       assert.ok(pixels.every(gray) && pixels.some(([r]) => r > 20));
     } else if (label === "Audience palette input 7" || label === "Material edit") {

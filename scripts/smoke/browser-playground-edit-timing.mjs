@@ -19,7 +19,7 @@ const setup = (color) => `osc(8, 0.15).color(0.05, 0.10, 0.55).out(o1);
 ${scene(color)}
 src(o1).layer(src(o2)).out(o0);
 render(o0);`;
-const marker = "shape(4, 0.14, 0.01).scrollX(0.39)";
+const marker = "shape(4, 0.14, 0.01).scrollX(-0.39)";
 const composite = "src(o1).layer(src(o2))";
 const seed = `${composite}.layer(solid(1, 1, 0).mask(${marker})).out(o0);`;
 const feedback = `${composite}.layer(src(o0).mask(${marker}).mult(solid(1, 1, 1, 0.995))).out(o0);`;
@@ -30,11 +30,12 @@ const cachedSampler = `renderScene(<mesh>
 const bad = `${scene(green)}
 await window.holdTimingCue();
 throw new Error("Rejected timing cue");`;
-const log = { backend, url: url.href, samplePoints: [[0.5, 0.5], [0.11, 0.5], [0.89, 0.5]], blocks: [], lifetime: [],
+const samplePoints = [0.5, 0.89, 0.74];
+const log = { backend, url: url.href, samplePoints, row: 0.5, blocks: [], lifetime: [],
   fixture: { setup: setup(red), seed, feedback, noFeedback, bad, cachedSampler, red: scene(red), green: scene(green) } };
 await mkdir(directory, { recursive: true });
 
-function installProbe() {
+function installProbe([centerX, markerX, controlX]) {
   const allocations = new Map();
   const ledger = [];
   const callbacks = new Set();
@@ -299,7 +300,7 @@ function installProbe() {
           && document.visibilityState === "visible";
         trace.frames.push(event);
         if (trace.pixels) {
-          reader.capture(event, (pixels) => { event.pixels = [0.5, 0.11, 0.89].map((x) => point(pixels, x)); });
+          reader.capture(event, (pixels) => { event.pixels = [centerX, markerX, controlX].map((x) => point(pixels, x)); });
           event.maskPendingBefore = trace.maskQueue.size;
           if (trace.maskQueue.size < 12) {
             const captured = trace;
@@ -315,7 +316,7 @@ function installProbe() {
                 }));
             };
             event.maskRead = "pending";
-            const pending = Promise.all([sample(2, [0.5, 0.11]), sample(1, [0.11, 0.5, 0.89])])
+            const pending = Promise.all([sample(2, [centerX, markerX]), sample(1, [markerX, centerX, controlX])])
               .then(([[center, marker], [background, behindCenter, side]]) => {
                 event.masks = { center, marker, background, behindCenter, side };
                 event.maskRead = "ready";
@@ -436,7 +437,9 @@ function measurement(trace, from, until) {
 const browser = await chromium.launch({ channel: "chrome" });
 const loadedAssets = [];
 let page;
-const screenshotPoints = [0.5, 0.11, 0.89];
+// The stock Overlay editor covers the left half of the stage in the visible page.
+const screenshotPoints = [0.53, samplePoints[1], samplePoints[2]];
+log.screenshotPoints = screenshotPoints;
 log.browser = browser.version();
 try {
   log.viewport = { width: 1280, height: 980, dpr: 1 };
@@ -447,7 +450,7 @@ try {
     context = await browser.newContext({ viewport: { width: log.viewport.width, height: log.viewport.height },
       deviceScaleFactor: log.viewport.dpr });
     await context.addInitScript(installStageEvidence);
-    await context.addInitScript(installProbe);
+    await context.addInitScript(installProbe, samplePoints);
     page = await context.newPage();
     await page.exposeFunction("captureHeldCompositor", async (event) => {
       const filename = "rejected-retained-visible-" + event.frame + ".png";
