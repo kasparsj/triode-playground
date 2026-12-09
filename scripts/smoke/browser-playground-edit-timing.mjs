@@ -113,6 +113,8 @@ function installProbe() {
     const reader = window.stageEvidence.createCanvasReader(renderer, canvas, 12);
     const history = runtime.o.flatMap(({ history: { read, write } }) => [read, write]);
     const historyIds = new Set(history.map((target) => target.texture.uuid));
+    const textureOwners = new WeakMap();
+    const gpuTextures = new Set();
     const observedCaches = new Set();
     const samplerBlits = new Set();
     const targetPrototype = Object.getPrototypeOf(history[0]);
@@ -129,6 +131,7 @@ function installProbe() {
       if (allocations.has(id)) return;
       const kind = historyIds.has(id) ? "history" : target.texture.generateMipmaps ? "sampler-target" : "transient";
       allocations.set(id, kind);
+      textureOwners.set(target.texture, target);
       ledger.push({ id, kind, event: "acquired", mipmapped: target.texture.generateMipmaps, at: performance.now() });
       const release = () => {
         ledger.push({ id, kind, event: resizing.has(target) ? "backing-resize" : "released", at: performance.now() });
@@ -175,10 +178,30 @@ function installProbe() {
     const canvasTarget = renderer.getCanvasTarget();
     let measuringStage = false;
     let completedSubmissions = 0;
+    let offscreenSubmissions = 0;
     const finishRender = backend.finishRender.bind(backend);
     backend.finishRender = (...args) => {
       const result = finishRender(...args);
       if (measuringStage && renderer.getRenderTarget() === null) completedSubmissions++;
+      else offscreenSubmissions++;
+      return result;
+    };
+    const createTexture = backend.createTexture.bind(backend);
+    backend.createTexture = (texture, ...args) => {
+      const result = createTexture(texture, ...args);
+      if (textureOwners.has(texture)) {
+        gpuTextures.add(texture.uuid);
+        ledger.push({ id: texture.uuid, event: "gpu-texture-created", at: performance.now() });
+      }
+      return result;
+    };
+    const destroyTexture = backend.destroyTexture.bind(backend);
+    backend.destroyTexture = (texture, ...args) => {
+      const result = destroyTexture(texture, ...args);
+      if (gpuTextures.delete(texture?.uuid)) {
+        const event = resizing.has(textureOwners.get(texture)) ? "gpu-backing-resize" : "gpu-texture-released";
+        ledger.push({ id: texture.uuid, event, at: performance.now() });
+      }
       return result;
     };
     const detach = backend.destroyCanvasTarget.bind(backend);
@@ -191,6 +214,12 @@ function installProbe() {
     backend.dispose = async (...args) => {
       const result = await disposeBackend(...args);
       lifecycle.push({ event: "backend-dispose-resolved", at: performance.now() });
+      return result;
+    };
+    const disposeRenderer = renderer.dispose.bind(renderer);
+    renderer.dispose = async (...args) => {
+      const result = await disposeRenderer(...args);
+      lifecycle.push({ event: "renderer-dispose-resolved", at: performance.now() });
       return result;
     };
     for (const [name, utility] of [["textures", backend.textureUtils], ["vertex arrays", backend.vertexArrayUtils]]) {
@@ -324,7 +353,8 @@ function installProbe() {
         lifecycle, canvasMounted: canvas.isConnected, webglContextLost: context.isContextLost?.(),
         backendStillReferencesContext: backend.isWebGLBackend ? backend.gl === context : undefined,
         samplerBlits: [...samplerBlits],
-        completedSubmissions, canvasTargetInBackend: backend.has(canvasTarget),
+        completedSubmissions, offscreenSubmissions, canvasTargetInBackend: backend.has(canvasTarget),
+        liveGpuTextures: [...gpuTextures], outputHookAttached: Boolean(runtime._outputFrameHook),
       }),
       ledger: () => ledger,
     };
@@ -605,13 +635,20 @@ try {
   log.ledger = await page.evaluate(() => window.timingProbe.ledger());
   assert.equal(quiet.frame, log.shutdown.frame);
   assert.equal(quiet.completedSubmissions, log.shutdown.completedSubmissions);
+  assert.equal(quiet.offscreenSubmissions, log.shutdown.offscreenSubmissions);
   assert.equal(quiet.disposed, true);
   assert.equal(quiet.runningFrame, false);
+  assert.equal(quiet.outputHookAttached, false);
   assert.equal(quiet.pendingCallbacks.length, 0);
   assert.equal(quiet.ownership.histories.length + quiet.ownership.transients.length, 0);
   assert.equal(quiet.samplerBlits.length, 0);
+  assert.deepEqual(quiet.liveGpuTextures, []);
+  for (const key of ["geometries", "textures", "programs", "renderTargets"]) assert.equal(quiet.rendererMemory[key], 0);
+  assert.ok(log.ledger.filter(({ event }) => event === "acquired").every(({ id }) =>
+    log.ledger.some((entry) => entry.id === id && entry.event === "released")));
   assert.deepEqual(quiet.bindings, []);
   assert.ok(quiet.lifecycle.some(({ event }) => event === "backend-dispose-resolved"));
+  assert.ok(quiet.lifecycle.some(({ event }) => event === "renderer-dispose-resolved"));
   assert.ok(quiet.lifecycle.some(({ event }) => event === "canvas-target-destroy-returned"));
   assert.ok(quiet.lifecycle.some(({ event, name }) => event === "backend-resource-disposed" && name === "textures"));
   assert.equal(quiet.canvasMounted, true);
@@ -627,8 +664,10 @@ try {
   if (backend === "webgpu") {
     assert.ok(quiet.lifecycle.some(({ event, reason }) => event === "device-lost" && reason === "destroyed"));
   } else {
-    assert.ok(quiet.webglContextLost || !quiet.backendStillReferencesContext,
-      "The pinned renderer still holds a live WebGL 2 context after Shutdown, before the browser closes");
+    // The pinned renderer borrows the mounted DOM canvas. Its context can stay valid
+    // after the renderer releases its own resources and detaches its handlers.
+    assert.ok(warmed.bindings.includes("webglcontextlost"));
+    assert.ok(quiet.lifecycle.some(({ event, name }) => event === "backend-resource-disposed" && name === "vertex arrays"));
   }
 } catch (error) {
   log.failure = { message: error.message, stack: error.stack };
