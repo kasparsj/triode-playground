@@ -406,7 +406,7 @@ renderScene(<>
       const visibleMotion = after.filter((event) => {
         const producer = previousFrame(frames, event);
         const earlier = producer && previousFrame(frames, producer);
-        if (!earlier) return false;
+        if (!earlier || !sameGraph(producer.graphs, event.graphs) || !sameGraph(earlier.graphs, event.graphs)) return false;
         return someX(event, (x) => {
           const current = point(event.pixels, x);
           const oldPixel = point(producer.pixels, x);
@@ -415,10 +415,12 @@ renderScene(<>
           const olderForeground = output(earlier, 2, x);
           const history = output(producer, 0, x);
           const expected = trailBlend(layer(background, foreground), history);
-          if (foreground[3] < 240 || near(foreground, olderForeground, 10) || near(current, oldPixel, 10)
-            || near(current, background, 10) || !near(current, expected, 3) || !nearStage(event, 0, x)) return false;
+          const entered = foreground[3] >= 240 && olderForeground[3] < 24;
+          const vacated = foreground[3] < 24 && olderForeground[3] >= 240;
+          if ((!entered && !vacated) || near(current, oldPixel, 10) || (entered && near(current, background, 10))
+            || !near(current, expected, 3) || !nearStage(event, 0, x)) return false;
           event.motion = { x, producer: producer.frame, current: [...current], previous: [...oldPixel],
-            foreground: [...foreground], background: [...background], expected };
+            foreground: [...foreground], previousForeground: [...olderForeground], background: [...background], expected };
           return true;
         });
       });
