@@ -12,9 +12,10 @@ const browser = await (browserName === "firefox" ? firefox : chromium).launch(
 const page = await browser.newPage({ viewport: { width: 1280, height: 980 }, deviceScaleFactor: 1 });
 const url = process.env.TRIODE_PLAYGROUND_URL ?? "http://127.0.0.1:8773/";
 const evidence = process.env.TRIODE_REHEARSAL_OUTPUT ?? ".omx/evidence/triode-playground-r3f";
+const visiblePoints = [0.51, 0.53, 0.56, 0.59, 0.62, 0.66, 0.73, 0.81, 0.91];
 await mkdir(evidence, { recursive: true });
 await page.addInitScript(installStageEvidence);
-await page.addInitScript(() => {
+await page.addInitScript((points) => {
   const inputs = [];
   window.addEventListener("keydown", (event) => {
     if (!event.isTrusted || event.target.id !== "code-editor" || event.key !== "Enter"
@@ -27,7 +28,6 @@ await page.addInitScript(() => {
   window.rehearsalInputs = inputs;
   window.observeTriodePlayground = (runtime, host, _, { DataUtils }) => {
     const { canvas, synth, o } = runtime;
-    const points = [0.12, 0.3, 0.4, 0.5, 0.6, 0.7, 0.88];
     const { exposedStage, outputRow, stageRow, witnessDraw } = window.stageEvidence;
     const draw = runtime.presentation.draw.bind(runtime.presentation);
     const graphIds = new WeakMap();
@@ -150,7 +150,7 @@ await page.addInitScript(() => {
       }),
     };
   };
-});
+}, visiblePoints);
 
 const records = [];
 try {
@@ -269,8 +269,7 @@ renderScene(<>
     assert.ok(after.frame > before.frame);
     assert.ok(after.presentedAt >= input.at);
     const screenshot = `${String(second).padStart(2, "0")}-${browserName}-visible.png`;
-    const points = [0.51, 0.53, 0.56, 0.59, 0.62, 0.66, 0.73, 0.81, 0.91];
-    const visible = await visibleStageScreenshot(page, path.join(evidence, screenshot), points);
+    const visible = await visibleStageScreenshot(page, path.join(evidence, screenshot), visiblePoints);
     record.corroboration = { screenshot, ...visible };
     const { draw } = visible.after;
     assert.ok(draw.frame >= after.frame && draw.presentedAt >= after.presentedAt);

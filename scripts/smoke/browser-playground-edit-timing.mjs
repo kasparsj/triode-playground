@@ -593,6 +593,7 @@ try {
   if (backend === "webgpu") assert.equal(log.renderer.adapter.isFallbackAdapter, false);
   assert.equal(await page.evaluate(() => document.visibilityState), "visible");
   log.dimensions = initial.dimensions;
+  await page.waitForTimeout(2000);
 
   const idle = async (pixels) => {
     await startTrace(pixels);
