@@ -278,17 +278,22 @@ function installProbe() {
         trace.frames.push(event);
         if (trace.pixels) {
           reader.capture(event, (pixels) => { event.pixels = [0.5, 0.11, 0.89].map((x) => point(pixels, x)); });
-          if (frame % 6 === 0 && !trace.maskPending) {
+          if (frame % 3 === 0 && !trace.maskPending) {
             const captured = trace;
-            const sample = (index, fraction) => {
+            const sample = (index, fractions) => {
               const target = runtime.o[index].history.read;
-              return renderer.readRenderTargetPixelsAsync(target, Math.floor(target.width * fraction),
-                Math.floor(target.height / 2), 1, 1).then((values) =>
-                Array.from(values.subarray(0, 4), (value) => Math.round(DataUtils.fromHalfFloat(value) * 255)));
+              const points = fractions.map((fraction) => Math.floor(target.width * fraction));
+              const first = Math.min(...points);
+              const width = Math.max(...points) - first + 1;
+              return renderer.readRenderTargetPixelsAsync(target, first, Math.floor(target.height / 2), width, 1)
+                .then((values) => points.map((point) => {
+                  const offset = (point - first) * 4;
+                  return Array.from(values.subarray(offset, offset + 4), (value) => Math.round(DataUtils.fromHalfFloat(value) * 255));
+                }));
             };
             event.maskRead = "pending";
-            captured.maskPending = Promise.all([sample(2, 0.5), sample(2, 0.11), sample(1, 0.11), sample(1, 0.89)])
-              .then(([center, marker, background, side]) => {
+            captured.maskPending = Promise.all([sample(2, [0.5, 0.11]), sample(1, [0.11, 0.89])])
+              .then(([[center, marker], [background, side]]) => {
                 event.masks = { center, marker, background, side };
                 event.maskRead = "ready";
               }, (error) => { event.maskRead = error.message; })
@@ -557,8 +562,9 @@ try {
     assert.ok(during.some(({ scene }) => scene.rotation !== during[0].scene.rotation));
     assert.ok(new Set(during.map(({ pixels }) => pixels[1].join(","))).size > 1, "History must change through rejection");
     const masks = during.filter(({ masks }) => masks);
+    const blueControl = ([red, green, blue, alpha]) => blue >= 2 * Math.max(red, green) && alpha === 255;
     assert.ok(masks.length >= 2 && masks.every(({ masks, pixels }) => masks.center[3] > 240 && masks.marker[3] < 8
-      && !ink(masks.background) && !ink(pixels[2]) && Math.abs(masks.side[2] - pixels[2][2]) <= 4),
+      && !ink(masks.background) && blueControl(masks.side) && blueControl(pixels[2])),
     "The history marker is outside the foreground and absent from the source background and control region");
     assert.equal(corrected.scene.commit, trace.inputs[1].result);
     assert.notEqual(corrected.scene.commit, trace.inputs[1].priorScene);
