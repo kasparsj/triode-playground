@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright";
 import { mandelbrotSketchUrl } from "../../src/presets/example-ports.js";
+import { installStageEvidence } from "./browser-stage-evidence.mjs";
 
 function observeParameters() {
   window.observeTriodePlayground = (runtime, host, _, { DataUtils }) => {
     const attempts = [];
+    let input;
+    window.addEventListener("keydown", (event) => {
+      if (!event.isTrusted || event.key !== "Enter" || !event.altKey || event.target.id !== "code-editor") return;
+      input = { at: performance.now(), cursor: event.target.selectionStart, source: event.target.value };
+    }, { capture: true });
     let next;
     let frames = 0;
     const tick = runtime.tick.bind(runtime);
@@ -17,6 +23,11 @@ function observeParameters() {
       const fixture = next;
       next = undefined;
       const attempt = { params: options.params, prepared: false };
+      if (input) {
+        const range = document.querySelector("#status").dataset.range.split(":").map(Number);
+        attempt.input = { ...input, range, executed: input.source.slice(...range) };
+        input = undefined;
+      }
       attempts.push(attempt);
       return run(
         lease,
@@ -27,7 +38,10 @@ function observeParameters() {
           if (fixture?.fail) throw new Error("parameter fixture failure");
         },
         options,
-      );
+      ).then((result) => {
+        attempt.commit = typeof result === "number" ? result : result.id;
+        return result;
+      });
     };
     const passIds = new WeakMap();
     let nextPass = 0;
@@ -70,6 +84,28 @@ function observeParameters() {
       );
       return Array.from(pixels.subarray(0, 4), DataUtils.fromHalfFloat);
     };
+    let captureCenter;
+    let draw = 0;
+    const present = runtime.presentation.draw.bind(runtime.presentation);
+    runtime.presentation.draw = (...args) => {
+      const result = present(...args);
+      draw++;
+      if (captureCenter) {
+        const { canvas, renderer, o } = runtime;
+        const { stageRow, outputRow } = window.stageEvidence;
+        const at = performance.now();
+        const frame = draw;
+        const center = (rgba) => rgba.slice(Math.floor(rgba.length / 8) * 4, Math.floor(rgba.length / 8) * 4 + 4);
+        const stage = center(stageRow(canvas));
+        const display = args[1].label;
+        const commit = host.inspect(o[1]).commit;
+        const { resolve, reject } = captureCenter;
+        captureCenter = undefined;
+        outputRow(renderer, o[2], DataUtils.fromHalfFloat).then(({ rgba, texture }) =>
+          resolve({ at, frame, display, commit, stage, output: center(rgba), texture }), reject);
+      }
+      return result;
+    };
     window.parameterProbe = {
       inspect: () => ({
         attempts,
@@ -81,6 +117,7 @@ function observeParameters() {
         rendering: runtime.rendering,
       }),
       sample,
+      nextCenter: () => new Promise((resolve, reject) => { captureCenter = { resolve, reject }; }),
       holdNext: (fail) => {
         next = {
           fail,
@@ -124,6 +161,7 @@ const browser = await (useFirefox ? firefox : chromium).launch(
       },
 );
 const page = await browser.newPage({ viewport: { width: 900, height: 780 } });
+await page.addInitScript(installStageEvidence);
 await page.addInitScript(observeParameters);
 const errors = [];
 page.on("pageerror", (error) => errors.push(error.message));
@@ -347,6 +385,42 @@ async function checkBridge() {
   console.log(
     "Scene Texture Bridge applied its pending geometry edits only in their respective cues.",
   );
+}
+
+async function checkBridgeSourceEdit() {
+  const rendering = await open("scene-texture-bridge-jsx");
+  const before = await read();
+  const beforePixel = await page.evaluate(() => window.parameterProbe.nextCenter());
+  const source = await editor.inputValue();
+  const edited = source.replace("cnoise(100).saturate(params.sat)", "solid(1,0,0)");
+  assert.notEqual(edited, source);
+  await editor.fill(edited);
+  await runBlock("<PointField");
+  await status("Scene committed (2)");
+  await waitForFrames();
+  const after = await read();
+  const afterPixel = await page.evaluate(() => window.parameterProbe.nextCenter());
+  assert.notDeepEqual(afterPixel.stage, beforePixel.stage);
+  assert.notDeepEqual(afterPixel.output, beforePixel.output);
+  for (const sample of [beforePixel, afterPixel]) {
+    assert.equal(sample.display, "o2");
+    assert.ok(sample.output.every((channel, index) => Math.abs(channel - sample.stage[index]) <= 4));
+  }
+  const [red, green, blue, alpha] = afterPixel.stage;
+  assert.ok(red > 32 && red - Math.max(green, blue) > 24 && alpha === 255, JSON.stringify(afterPixel));
+  assert.equal(after.view, "o2");
+  assert.equal(before.view, after.view);
+  assert.equal(after.attempts.length, before.attempts.length + 1);
+  const attempt = after.attempts.at(-1);
+  assert.equal(attempt.input.source, edited);
+  assert.match(attempt.input.executed, /<PointField/);
+  assert.match(attempt.input.executed, /solid\(1,0,0\)/);
+  assert.ok(afterPixel.frame > beforePixel.frame && afterPixel.at >= attempt.input.at);
+  assert.equal(afterPixel.commit, attempt.commit);
+  assert.notEqual(after.outputs[1].commit, before.outputs[1].commit);
+  for (const index of [0, 2, 3]) assert.deepEqual(after.outputs[index], before.outputs[index]);
+  console.log(JSON.stringify({ score: "Scene Texture Bridge source-only edit", rendering,
+    source, edited, gesture: "Alt+Enter on <PointField", before, after, beforePixel, afterPixel }));
 }
 
 async function checkStructuralTorus() {
@@ -736,14 +810,11 @@ async function checkMandelbrot() {
 }
 
 try {
-  await checkMandelbrot();
-  await checkDraft();
-  await checkStagedReaders();
-  await checkBridge();
-  await checkStructuralTorus();
-  await checkPrecision();
-  await checkGroupSpin();
-  await checkRepeatPlane();
+  const baselineChecks = [checkDraft, checkStagedReaders, checkBridge, checkBridgeSourceEdit, checkStructuralTorus];
+  const checks = process.argv.includes("--live-coding-baseline")
+    ? baselineChecks
+    : [checkMandelbrot, ...baselineChecks, checkPrecision, checkGroupSpin, checkRepeatPlane];
+  for (const check of checks) await check();
   assert.deepEqual(errors, []);
   console.log(
     `Playground parameter smoke passed (${browser.browserType().name()} ${browser.version()})`,

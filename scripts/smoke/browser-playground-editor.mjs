@@ -1064,31 +1064,70 @@ cueBlue().out(o1);`, "Scene committed");
     try {
       await startup.addInitScript(() => {
         window.startupObserved = false;
+        const events = window.startupEvents = [];
         window.observeTriodePlayground = () => { window.startupObserved = true; };
         const requestAdapter = window.GPU.prototype.requestAdapter;
+        const hold = new Promise((resolve) => {
+          window.releaseStartupAdapter = () => {
+            events.push({ event: "adapter-released", at: performance.now() });
+            resolve();
+          };
+        });
         window.GPU.prototype.requestAdapter = async function (...args) {
-          await new Promise((resolve) => { window.releaseStartupAdapter = resolve; });
-          return requestAdapter.apply(this, args);
+          events.push({ event: "adapter-held", at: performance.now() });
+          await hold;
+          try {
+            const adapter = await requestAdapter.apply(this, args);
+            events.push({ event: adapter ? "adapter-acquired" : "adapter-unavailable", at: performance.now() });
+            return adapter;
+          } catch (error) {
+            events.push({ event: "adapter-rejected", at: performance.now(), message: error.message });
+            throw error;
+          }
         };
         const requestDevice = window.GPUAdapter.prototype.requestDevice;
         window.GPUAdapter.prototype.requestDevice = async function (...args) {
-          const device = await requestDevice.apply(this, args);
-          device.lost.then(({ reason }) => { window.startupDeviceLost = reason; });
-          return device;
+          events.push({ event: "device-requested", at: performance.now() });
+          try {
+            const device = await requestDevice.apply(this, args);
+            events.push({ event: "device-acquired", at: performance.now() });
+            device.lost.then(({ reason, message }) => {
+              window.startupDeviceLost = reason;
+              events.push({ event: "device-lost", reason, message, at: performance.now() });
+            });
+            return device;
+          } catch (error) {
+            events.push({ event: "device-rejected", at: performance.now(), message: error.message });
+            throw error;
+          }
         };
       });
       await startup.goto(url);
-      await startup.waitForFunction(() => Boolean(window.releaseStartupAdapter));
-      await startup.getByRole("button", { name: "Shutdown" }).click();
-      await startup.waitForFunction(() => document.querySelector("output").textContent === "Shut down");
+      await startup.waitForFunction(() => window.startupEvents.some(({ event }) => event === "adapter-held"));
+      const shutdown = startup.getByRole("button", { name: "Shutdown" });
+      await shutdown.click();
+      assert.equal(await shutdown.isDisabled(), true);
+      const shutdownStatus = startup.locator("#status");
+      assert.notEqual(await shutdownStatus.textContent(), "Shut down");
+      assert.equal(await startup.evaluate(() => window.startupObserved), false);
       await startup.evaluate(() => window.releaseStartupAdapter());
-      await startup.waitForFunction(() => window.startupDeviceLost === "destroyed");
+      await shutdownStatus.filter({ hasText: /^Shut down$/ }).waitFor();
+      await startup.waitForFunction(() => window.startupDeviceLost !== undefined || window.startupEvents
+        .some(({ event }) => ["adapter-unavailable", "adapter-rejected", "device-rejected"].includes(event)));
       startupShutdown = await startup.evaluate(() => ({
         hostStarted: window.startupObserved,
         deviceLost: window.startupDeviceLost,
         status: document.querySelector("output").textContent,
       }));
       assert.deepEqual(startupShutdown, { hostStarted: false, deviceLost: "destroyed", status: "Shut down" });
+      startupShutdown.events = await startup.evaluate(() => window.startupEvents);
+    } catch (error) {
+      const observed = await startup.evaluate(() => ({
+        events: window.startupEvents, hostStarted: window.startupObserved,
+        status: document.querySelector("#status")?.textContent,
+      })).catch((cause) => ({ error: cause.message }));
+      console.error(JSON.stringify({ probe: "startup-shutdown", observed }));
+      throw error;
     } finally {
       await startup.close();
     }
