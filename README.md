@@ -23,6 +23,25 @@ Run `git submodule update --init` if you cloned without the engine or changed br
 
 The standalone document is `src/index.html` and its entry is `src/standalone/main.js`. The editor library lives in `src/editor/`, with its cue and scene runtime in `src/playground/` and presets in `src/presets/`. Vite serves `public/assets/` directly for local development.
 
+## Send an output to a hosted extension
+
+The optional third argument to `initExtension` binds one Triode output. The local extension server must allow cross-origin requests for its scripts and assets because the iframe has an opaque origin.
+
+```js
+await s0.initExtension('http://127.0.0.1:8773/image-palette/', () => ({ swatchCount: 5 }), { input: o1 });
+solid(1, 0.2, 0.1).out(o1);
+src(s0).out(o0);
+render(o0);
+```
+
+A bound extension acknowledges its port before the cue commits. The source starts transparent, then receives the first rendered result after the cue publishes its output. The host samples only the bound output, independently of `render()`. A stalled or failed connection reports a Media error and retains its last completed texture. Running the cue again reconnects it.
+
+The host captures display-encoded sRGB RGBA8 pixels in top-left row order, with straight alpha and channels clamped to the byte range. Input bitmaps preserve aspect ratio, with a longest side of at most 256 pixels. The host starts at most 10 requests per second, keeps one capture or render in flight, and skips intermediate frames while busy.
+
+The extension runs inside an opaque sandboxed iframe. The host transfers a scoped `MessagePort` in a `triode-extension-connect` message. For a bound output, the message also includes `input: true`, and the extension sends `{ type: 'ready' }` on the port. The render request is `{ type: 'render', parameters, input?, requestId? }`. Parameters remain scalar. A bound request transfers one `ImageBitmap` to the extension, which owns and closes it. Reply with `{ type: 'frame', bitmap, requestId }` and transfer the returned bitmap, or send `{ type: 'error', message, requestId }`. Echo the ID when present. The host closes reply bitmaps after use, and requires a stable returned frame size after the first result.
+
+Calls that omit the input use the same render exchange with scalar parameters and no input or request ID. They prepare the first returned frame before cue publication and request updates when parameters change.
+
 ## Verify
 
 ```sh
