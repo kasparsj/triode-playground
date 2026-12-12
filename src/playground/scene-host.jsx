@@ -17,6 +17,7 @@ import { callbackHookNames, cueError, hookNames, liveReads, numericHookNames } f
 import { applyMedia, disposeMedia, sourceScope } from './cue-media.js';
 import { bindDrawing, bindTrail } from './cue-drawing.js';
 import { createCueAdmission } from './cue-admission.js';
+import { createExtensionInput } from './extension-input.js';
 import { createHeightSurface } from './cue-deformation.js';
 import {
   componentIdentity, createCueParameters, initializeComponentStates, prepareComponentParameters, readComponentParameters,
@@ -177,6 +178,7 @@ export async function createSceneHost(runtime, onError) {
   const suzanneAsset = createSuzanneAsset();
   const waiting = new Set();
   const sourceOwners = new Map();
+  const completedOutputFrames = new Map();
   const textureOwners = new Map();
   const scopedDataTextures = new WeakMap();
   const cueTargets = new WeakSet();
@@ -1008,7 +1010,7 @@ export async function createSceneHost(runtime, onError) {
         const ready = pending.then(() => undefined);
         ready.catch(() => {});
         return ready;
-      }, error => onError(cueError(error, 'Media')));
+      }, error => onError(cueError(error, 'Media')), bindExtensionInput);
     }
     scope.renderScene = (tree, output = runtime.o[0], options = {}) => {
       if (!runtime.o.includes(output)) throw new Error('Expected a Triode scene output');
@@ -1042,7 +1044,16 @@ export async function createSceneHost(runtime, onError) {
     }
   }
 
+  function checkMedia(job) {
+    try {
+      for (const { resource } of job.media.values()) resource?.check?.();
+    } catch (error) {
+      throw cueError(error, 'Media');
+    }
+  }
+
   function stageInputs(job) {
+    checkMedia(job);
     const rollback = [];
     for (const [slot, { resource }] of job.media) {
       const { src, tex, dynamic, width, height } = slot;
@@ -1307,6 +1318,7 @@ export async function createSceneHost(runtime, onError) {
 
   function assertCurrent(job) {
     job.lease.signal.throwIfAborted();
+    checkMedia(job);
     if (job.stageSizeVersion !== stageSizeVersion ||
       job.width !== runtime.width || job.height !== runtime.height || job.sizeChanged) {
       throw new Error('Stage resized during cue publication');
@@ -1352,10 +1364,31 @@ export async function createSceneHost(runtime, onError) {
     }
   }
 
+  function recordOutputFrames(previousReads) {
+    for (const [index, output] of runtime.o.entries()) {
+      const { read } = output.history;
+      if (previousReads[index] !== read && outputAvailable(output)) {
+        completedOutputFrames.set(output, { target: read, passes: output.passes, sizeVersion: stageSizeVersion });
+      }
+    }
+  }
+
+  function bindExtensionInput(output) {
+    if (!runtime.o.includes(output)) throw new TypeError('Expected a Triode output for extension input.');
+    return createExtensionInput(renderer, output, () => {
+      const frame = completedOutputFrames.get(output);
+      if (frame?.target === output.history.read && frame.passes === output.passes) return frame;
+    });
+  }
+
   const releaseOutputFrame = runtime.setOutputFrameHook(({ delta, drawRetained: drawInstalled }) => {
+    const readTargets = () => runtime.o.map(output => output.history.read);
     const drawRetained = () => {
       historyVersion++;
-      return drawInstalled();
+      const previousReads = readTargets();
+      const result = drawInstalled();
+      recordOutputFrames(previousReads);
+      return result;
     };
     const staged = [...waiting].find(job => job.frame);
     const stagedState = staged && [...staged.graphs.values()].some(({ candidate }) => hasComponentPolicy(candidate, 'reserveFrame'));
@@ -1396,6 +1429,7 @@ export async function createSceneHost(runtime, onError) {
       return drawRetained();
     }
 
+    let previousReads;
     const rollbacks = [];
     const restoreScenes = () => {
       while (rollbacks.length) rollbacks.pop()();
@@ -1429,6 +1463,7 @@ export async function createSceneHost(runtime, onError) {
       }
       if (job.frame) {
         assertCurrent(job);
+        previousReads = readTargets();
         job.frame.publish();
         for (const edit of job.heightEdits) edit.publish();
         job.frame.dispose();
@@ -1500,6 +1535,7 @@ export async function createSceneHost(runtime, onError) {
     }
     if (inspectedOutput && !outputAvailable(inspectedOutput)) inspectedOutput = undefined;
     if (job.graphs.size) mount();
+    if (previousReads) recordOutputFrames(previousReads);
     for (const [slot, { resource }] of job.media) {
       disposeMedia(sourceOwners.get(slot));
       applyMedia(slot, resource);
@@ -1615,6 +1651,7 @@ export async function createSceneHost(runtime, onError) {
   }
 
   function retireOutput(output) {
+    completedOutputFrames.delete(output);
     const previous = committed.get(output);
     if (previous) remove(previous);
     committed.delete(output);
@@ -1669,6 +1706,7 @@ export async function createSceneHost(runtime, onError) {
     }
     if (width !== runtime.width || height !== runtime.height) {
       stageSizeVersion++;
+      completedOutputFrames.clear();
       store.getState().setSize(width, height);
       runtime.setResolution(width, height);
     }

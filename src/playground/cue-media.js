@@ -97,7 +97,7 @@ export function applyMedia(slot, resource) {
   slot._updateDimensionsFromSource();
 }
 
-export function sourceScope(slot, stage, reportError) {
+export function sourceScope(slot, stage, reportError, bindExtensionInput) {
   const view = Object.create(slot);
   return Object.assign(view, {
     getTexture: () => slot.getTexture(),
@@ -107,12 +107,20 @@ export function sourceScope(slot, stage, reportError) {
       signal, () => navigator.mediaDevices.getDisplayMedia({ video: true }), null, options,
     )),
     initVideo: (url, options) => stage((signal) => videoResource(signal, null, url, options)),
-    initExtension: (url, readParameters) => stage(async (signal) => {
-      const { canvas, start, release } = await connectExtension(signal, url, readParameters, reportError);
+    initExtension: (url, readParameters, { input } = {}) => stage(async (signal) => {
+      const capture = input === undefined ? undefined : bindExtensionInput(input);
+      const { canvas, start, release, check } = await connectExtension(signal, url, readParameters, reportError, capture);
       const resource = canvasResource(canvas, false);
       return {
         ...resource,
-        start: () => start(() => { resource.tex.needsUpdate = true; }),
+        check,
+        start: () => start(resized => {
+          if (resized) {
+            resource.tex.dispose();
+            slot._updateDimensionsFromSource();
+          }
+          resource.tex.needsUpdate = true;
+        }),
         release,
       };
     }),
